@@ -58,11 +58,12 @@ class LanSettingsRequest(BaseModel):
     )
 
 
-def _build_lan_settings_response(session_hub: VoiceSessionHub) -> dict[str, object]:
-    """Combine GPU telemetry, Antigravity models, and voice compaction settings."""
+async def _build_lan_settings_response(session_hub: VoiceSessionHub) -> dict[str, object]:
+    """Combine GPU telemetry, Antigravity models, voice compaction, and usage readout."""
     payload: dict[str, object] = dict(session_hub.get_acceleration_state())
     payload["antigravity"] = session_hub.get_antigravity_settings()
     payload["compaction"] = session_hub.get_compaction_state()
+    payload["usage"] = await session_hub.refresh_usage_state()
     return payload
 
 
@@ -145,7 +146,10 @@ def create_lan_app(
         token = _extract_bearer(request.headers.get("authorization"))
         if security.verify_bearer_token(token) is None:
             return JSONResponse(status_code=401, content={"error": "unauthorized"})
-        return JSONResponse(status_code=200, content=_build_lan_settings_response(session_hub))
+        return JSONResponse(
+            status_code=200,
+            content=await _build_lan_settings_response(session_hub),
+        )
 
     @app.post("/api/v1/settings")
     async def update_lan_settings(payload: LanSettingsRequest, request: Request) -> JSONResponse:
@@ -178,7 +182,48 @@ def create_lan_app(
                 target_ratio=payload.autoCompactTargetRatio,
                 recent_turns_to_keep=payload.autoCompactRecentTurns,
             )
-        return JSONResponse(status_code=200, content=_build_lan_settings_response(session_hub))
+        return JSONResponse(
+            status_code=200,
+            content=await _build_lan_settings_response(session_hub),
+        )
+
+    @app.get("/api/v1/compaction")
+    async def get_lan_compaction(request: Request) -> JSONResponse:
+        token = _extract_bearer(request.headers.get("authorization"))
+        if security.verify_bearer_token(token) is None:
+            return JSONResponse(status_code=401, content={"error": "unauthorized"})
+        return JSONResponse(status_code=200, content=session_hub.get_compaction_state())
+
+    @app.post("/api/v1/compaction/run")
+    async def run_lan_compaction(request: Request) -> JSONResponse:
+        token = _extract_bearer(request.headers.get("authorization"))
+        if security.verify_bearer_token(token) is None:
+            return JSONResponse(status_code=401, content={"error": "unauthorized"})
+        snapshot = session_hub.trigger_compaction(reason="manual")
+        return JSONResponse(
+            status_code=200,
+            content={
+                "compacted": snapshot.compacted,
+                "reason": snapshot.reason,
+                "compressionRatio": snapshot.compression_ratio,
+                "charsBefore": snapshot.chars_before,
+                "charsAfter": snapshot.chars_after,
+                "turnsSummarized": snapshot.turns_summarized,
+                "recentTurnsKept": snapshot.recent_turns_kept,
+                "compaction": session_hub.get_compaction_state(),
+                "usage": await session_hub.refresh_usage_state(),
+            },
+        )
+
+    @app.get("/api/v1/usage")
+    async def get_lan_usage(request: Request, refresh: bool = False) -> JSONResponse:
+        token = _extract_bearer(request.headers.get("authorization"))
+        if security.verify_bearer_token(token) is None:
+            return JSONResponse(status_code=401, content={"error": "unauthorized"})
+        return JSONResponse(
+            status_code=200,
+            content=await session_hub.refresh_usage_state(force=refresh),
+        )
 
     @app.get("/api/v1/apk/info")
     async def get_lan_apk_info(request: Request) -> JSONResponse:

@@ -14,6 +14,7 @@ import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
+import android.widget.ProgressBar
 import android.widget.Spinner
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
@@ -25,15 +26,21 @@ import com.antispeak.app.model.ProtocolMessage
 import com.antispeak.app.network.AntigravityModelOption
 import com.antispeak.app.network.AntigravityModelSettings
 import com.antispeak.app.network.ApkUpdateClient
+import com.antispeak.app.network.CompactionBounds
+import com.antispeak.app.network.CompactionRunResult
+import com.antispeak.app.network.CompactionState
 import com.antispeak.app.network.LanDiscovery
 import com.antispeak.app.network.PairResult
 import com.antispeak.app.network.PairingClient
 import com.antispeak.app.network.ServerRuntimeSettings
+import com.antispeak.app.network.SessionUsageState
 import com.antispeak.app.network.SettingsClient
 import com.antispeak.app.network.SettingsResult
+import com.antispeak.app.network.UsageResult
 import com.antispeak.app.security.KeystoreTokenStore
 import com.antispeak.app.security.PairedConfig
 import com.antispeak.app.service.VoiceOverlayService
+import com.antispeak.app.ui.SettingsDisplayFormatter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -69,13 +76,35 @@ class MainActivity : AppCompatActivity() {
     private lateinit var txtCodingDesc: TextView
     private lateinit var btnSaveModels: Button
     private lateinit var txtModelsStatus: TextView
+    private lateinit var cardVoiceInput: View
+    private lateinit var switchPushToTalk: SwitchCompat
+    private lateinit var txtPttStatus: TextView
+    private lateinit var cardUsageContext: View
+    private lateinit var btnRefreshUsage: Button
+    private lateinit var txtUsageTurns: TextView
+    private lateinit var txtUsageTotals: TextView
+    private lateinit var txtUsageQuota: TextView
+    private lateinit var cardCompaction: View
+    private lateinit var switchAutoCompact: SwitchCompat
+    private lateinit var txtCompactionSummary: TextView
+    private lateinit var progressContextFullness: ProgressBar
+    private lateinit var txtCompactionDetail: TextView
+    private lateinit var inputCompactTurns: EditText
+    private lateinit var inputCompactIdle: EditText
+    private lateinit var inputCompactRatio: EditText
+    private lateinit var btnSaveCompaction: Button
+    private lateinit var btnCompactNow: Button
+    private lateinit var txtCompactionStatus: TextView
     private lateinit var cardPerformance: View
     private lateinit var switchGpuAccel: SwitchCompat
     private lateinit var txtGpuStatus: TextView
     private lateinit var txtUpdateStatus: TextView
     private lateinit var btnCheckUpdate: Button
     private var syncingGpuSwitch = false
+    private var syncingPttSwitch = false
+    private var syncingCompactSwitch = false
     private var syncingModelPickers = false
+    private var compactionBounds: CompactionBounds = CompactionBounds()
     private var talkCatalog: List<AntigravityModelOption> = emptyList()
     private var codingCatalog: List<AntigravityModelOption> = emptyList()
     private var effortLabels: Map<String, String> = emptyMap()
@@ -169,6 +198,25 @@ class MainActivity : AppCompatActivity() {
         txtCodingDesc = findViewById(R.id.txt_coding_desc)
         btnSaveModels = findViewById(R.id.btn_save_models)
         txtModelsStatus = findViewById(R.id.txt_models_status)
+        cardVoiceInput = findViewById(R.id.card_voice_input)
+        switchPushToTalk = findViewById(R.id.switch_push_to_talk)
+        txtPttStatus = findViewById(R.id.txt_ptt_status)
+        cardUsageContext = findViewById(R.id.card_usage_context)
+        btnRefreshUsage = findViewById(R.id.btn_refresh_usage)
+        txtUsageTurns = findViewById(R.id.txt_usage_turns)
+        txtUsageTotals = findViewById(R.id.txt_usage_totals)
+        txtUsageQuota = findViewById(R.id.txt_usage_quota)
+        cardCompaction = findViewById(R.id.card_compaction)
+        switchAutoCompact = findViewById(R.id.switch_auto_compact)
+        txtCompactionSummary = findViewById(R.id.txt_compaction_summary)
+        progressContextFullness = findViewById(R.id.progress_context_fullness)
+        txtCompactionDetail = findViewById(R.id.txt_compaction_detail)
+        inputCompactTurns = findViewById(R.id.input_compact_turns)
+        inputCompactIdle = findViewById(R.id.input_compact_idle)
+        inputCompactRatio = findViewById(R.id.input_compact_ratio)
+        btnSaveCompaction = findViewById(R.id.btn_save_compaction)
+        btnCompactNow = findViewById(R.id.btn_compact_now)
+        txtCompactionStatus = findViewById(R.id.txt_compaction_status)
         cardPerformance = findViewById(R.id.card_performance)
         switchGpuAccel = findViewById(R.id.switch_gpu_accel)
         txtGpuStatus = findViewById(R.id.txt_gpu_status)
@@ -230,6 +278,28 @@ class MainActivity : AppCompatActivity() {
         btnSaveModels.setOnClickListener {
             val existing = tokenStore.loadPairing() ?: return@setOnClickListener
             saveAntigravityModels(existing)
+        }
+        switchPushToTalk.setOnCheckedChangeListener { _, isChecked ->
+            if (syncingPttSwitch) return@setOnCheckedChangeListener
+            tokenStore.savePushToTalkEnabled(isChecked)
+            applyPushToTalkUi(isChecked)
+        }
+        btnRefreshUsage.setOnClickListener {
+            val existing = tokenStore.loadPairing() ?: return@setOnClickListener
+            refreshUsageNow(existing)
+        }
+        switchAutoCompact.setOnCheckedChangeListener { _, isChecked ->
+            if (syncingCompactSwitch) return@setOnCheckedChangeListener
+            val existing = tokenStore.loadPairing() ?: return@setOnCheckedChangeListener
+            saveCompactionSettings(existing, isChecked)
+        }
+        btnSaveCompaction.setOnClickListener {
+            val existing = tokenStore.loadPairing() ?: return@setOnClickListener
+            saveCompactionSettings(existing, switchAutoCompact.isChecked)
+        }
+        btnCompactNow.setOnClickListener {
+            val existing = tokenStore.loadPairing() ?: return@setOnClickListener
+            triggerManualCompaction(existing)
         }
     }
 
@@ -322,10 +392,15 @@ class MainActivity : AppCompatActivity() {
         btnNotif.isEnabled = !notifOk
 
         val existing = tokenStore.loadPairing()
-        btnStartOverlay.visibility = if (existing != null) View.VISIBLE else View.GONE
-        btnUnpair.visibility = if (existing != null) View.VISIBLE else View.GONE
-        cardAntigravityModels.visibility = if (existing != null) View.VISIBLE else View.GONE
-        cardPerformance.visibility = if (existing != null) View.VISIBLE else View.GONE
+        val pairedVisibility = if (existing != null) View.VISIBLE else View.GONE
+        btnStartOverlay.visibility = pairedVisibility
+        btnUnpair.visibility = pairedVisibility
+        cardAntigravityModels.visibility = pairedVisibility
+        cardVoiceInput.visibility = pairedVisibility
+        cardUsageContext.visibility = pairedVisibility
+        cardCompaction.visibility = pairedVisibility
+        cardPerformance.visibility = pairedVisibility
+        applyPushToTalkUi(tokenStore.isPushToTalkEnabled())
         if (existing != null) {
             if (inputHost.text.isNullOrBlank()) {
                 inputHost.setText(existing.host)
@@ -335,6 +410,15 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun applyPushToTalkUi(enabled: Boolean) {
+        syncingPttSwitch = true
+        switchPushToTalk.isChecked = enabled
+        syncingPttSwitch = false
+        txtPttStatus.text = getString(
+            if (enabled) R.string.ptt_mode_desc_ptt else R.string.ptt_mode_desc_always,
+        )
+    }
+
     private fun fetchServerSettings(config: PairedConfig) {
         uiScope.launch {
             when (val result = SettingsClient.fetch(config)) {
@@ -342,6 +426,8 @@ class MainActivity : AppCompatActivity() {
                 is SettingsResult.Failure -> {
                     txtGpuStatus.text = "Server unreachable (${result.reason})"
                     txtModelsStatus.text = "Unable to load models (${result.reason})"
+                    txtCompactionStatus.text = "Unable to load compaction (${result.reason})"
+                    txtUsageTurns.text = "Unable to load session usage (${result.reason})"
                 }
             }
         }
@@ -375,6 +461,103 @@ class MainActivity : AppCompatActivity() {
             else -> "Off — running on CPU (VRAM freed)"
         }
         settings.antigravity?.let(::applyAntigravityModels)
+        settings.compaction?.let(::applyCompactionState)
+        settings.usage?.let(::applyUsageState)
+    }
+
+    private fun applyCompactionState(state: CompactionState) {
+        compactionBounds = state.bounds
+        syncingCompactSwitch = true
+        switchAutoCompact.isChecked = state.enabled
+        syncingCompactSwitch = false
+        txtCompactionSummary.text = SettingsDisplayFormatter.formatCompactionSummary(state)
+        progressContextFullness.progress = state.contextFullnessPercent
+        txtCompactionDetail.text = SettingsDisplayFormatter.formatCompactionDetail(state)
+        if (!inputCompactTurns.hasFocus()) {
+            inputCompactTurns.setText(state.turnThreshold.toString())
+        }
+        if (!inputCompactIdle.hasFocus()) {
+            inputCompactIdle.setText(SettingsDisplayFormatter.formatIdleMinutesInput(state.idleMinutes))
+        }
+        if (!inputCompactRatio.hasFocus()) {
+            inputCompactRatio.setText(SettingsDisplayFormatter.formatTargetPercentInput(state.targetRatio))
+        }
+    }
+
+    private fun applyUsageState(usage: SessionUsageState) {
+        txtUsageTurns.text = SettingsDisplayFormatter.formatUsageTurnsAndContext(usage)
+        txtUsageTotals.text = SettingsDisplayFormatter.formatUsageTotalsAndSavings(usage)
+        txtUsageQuota.text = SettingsDisplayFormatter.formatQuotaSummary(usage.quota)
+    }
+
+    private fun saveCompactionSettings(config: PairedConfig, enabled: Boolean) {
+        val draft = SettingsDisplayFormatter.parseCompactionDraft(
+            turnsText = inputCompactTurns.text.toString(),
+            idleText = inputCompactIdle.text.toString(),
+            targetPctText = inputCompactRatio.text.toString(),
+            bounds = compactionBounds,
+        )
+        btnSaveCompaction.isEnabled = false
+        switchAutoCompact.isEnabled = false
+        txtCompactionStatus.text = "Saving auto-compaction settings…"
+        uiScope.launch {
+            val result = SettingsClient.setCompactionSettings(
+                config = config,
+                enabled = enabled,
+                turnThreshold = draft.turnThreshold,
+                idleMinutes = draft.idleMinutes,
+                targetRatio = draft.targetRatio,
+            )
+            btnSaveCompaction.isEnabled = true
+            switchAutoCompact.isEnabled = true
+            when (result) {
+                is SettingsResult.Success -> {
+                    applyServerSettings(result.settings)
+                    val pct = SettingsDisplayFormatter.formatTargetPercentInput(draft.targetRatio)
+                    txtCompactionStatus.text = if (enabled) {
+                        "Saved: compact every ${draft.turnThreshold} turns / ${draft.idleMinutes}m idle ($pct% target)"
+                    } else {
+                        "Auto-compaction paused (manual Compact Now still available)."
+                    }
+                }
+                is SettingsResult.Failure -> {
+                    txtCompactionStatus.text = "Failed to save compaction (${result.reason})"
+                }
+            }
+        }
+    }
+
+    private fun triggerManualCompaction(config: PairedConfig) {
+        btnCompactNow.isEnabled = false
+        txtCompactionStatus.text = "Compacting voice context…"
+        uiScope.launch {
+            val result = SettingsClient.runCompactionNow(config)
+            btnCompactNow.isEnabled = true
+            when (result) {
+                is CompactionRunResult.Success -> {
+                    result.outcome.compaction?.let(::applyCompactionState)
+                    result.outcome.usage?.let(::applyUsageState)
+                    txtCompactionStatus.text =
+                        SettingsDisplayFormatter.formatCompactionRunMessage(result.outcome)
+                }
+                is CompactionRunResult.Failure -> {
+                    txtCompactionStatus.text = "Compact Now failed (${result.reason})"
+                }
+            }
+        }
+    }
+
+    private fun refreshUsageNow(config: PairedConfig) {
+        btnRefreshUsage.isEnabled = false
+        txtUsageQuota.text = "Refreshing usage & quota…"
+        uiScope.launch {
+            val result = SettingsClient.fetchUsage(config, refresh = true)
+            btnRefreshUsage.isEnabled = true
+            when (result) {
+                is UsageResult.Success -> applyUsageState(result.usage)
+                is UsageResult.Failure -> txtUsageQuota.text = "Refresh failed (${result.reason})"
+            }
+        }
     }
 
     private fun applyAntigravityModels(ag: AntigravityModelSettings) {

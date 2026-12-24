@@ -1,6 +1,7 @@
 package com.antispeak.app.security
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -35,6 +36,7 @@ class KeystoreTokenStore(context: Context) {
         private const val KEY_FP_ENC = "fp_enc"
         private const val KEY_OVERLAY_X = "overlay_x"
         private const val KEY_OVERLAY_Y = "overlay_y"
+        private const val KEY_PUSH_TO_TALK = "push_to_talk_enabled"
     }
 
     private fun getOrCreateKey(): SecretKey {
@@ -115,5 +117,31 @@ class KeystoreTokenStore(context: Context) {
     fun loadOverlayPosition(): Pair<Int, Int>? {
         if (!prefs.contains(KEY_OVERLAY_X) || !prefs.contains(KEY_OVERLAY_Y)) return null
         return prefs.getInt(KEY_OVERLAY_X, 0) to prefs.getInt(KEY_OVERLAY_Y, 0)
+    }
+
+    /** Persist whether Push-to-Talk mode is enabled (defaults to false / Always-Listening). */
+    fun savePushToTalkEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_PUSH_TO_TALK, enabled).apply()
+    }
+
+    /** Return true when Push-to-Talk mode is enabled; Always-Listening is the default. */
+    fun isPushToTalkEnabled(): Boolean = prefs.getBoolean(KEY_PUSH_TO_TALK, false)
+
+    /** Listen for live Push-to-Talk preference toggles while the overlay service is running. */
+    fun registerPushToTalkListener(
+        onChanged: (Boolean) -> Unit,
+    ): SharedPreferences.OnSharedPreferenceChangeListener {
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == KEY_PUSH_TO_TALK) {
+                onChanged(isPushToTalkEnabled())
+            }
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        return listener
+    }
+
+    /** Unregister a previously registered SharedPreferences change listener. */
+    fun unregisterListener(listener: SharedPreferences.OnSharedPreferenceChangeListener) {
+        prefs.unregisterOnSharedPreferenceChangeListener(listener)
     }
 }

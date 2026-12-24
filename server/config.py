@@ -53,14 +53,10 @@ VAD_PRE_ROLL_FRAMES: Final[int] = 10
 
 # Conversational thinking feedback and playback pacing defaults
 THINKING_AMBIENT_DELAY_SECONDS: Final[float] = 1.0
-THINKING_CHECKIN_SCHEDULE_SECONDS: Final[tuple[float, ...]] = (4.0, 6.0, 7.0)
+THINKING_ETA_REQUEST_DELAY_SECONDS: Final[float] = 17.0
 THINKING_ESTIMATE_WAIT_SECONDS: Final[float] = 25.0
 THINKING_MIN_ETA_SECONDS: Final[float] = 5.0
 THINKING_MAX_ETA_SECONDS: Final[float] = 120.0
-THINKING_ACK_DELAY_SECONDS: Final[float] = 2.5
-THINKING_CHECKIN_INTERVAL_SECONDS: Final[float] = 6.5
-THINKING_BACKOFF_INTERVAL_SECONDS: Final[float] = 10.0
-THINKING_INITIAL_CHECKINS: Final[int] = 2
 THINKING_MAX_DURATION_SECONDS: Final[float] = 180.0
 TTS_PREBUFFER_SECONDS: Final[float] = 1.5
 THINKING_PREBUFFER_SECONDS: Final[float] = 0.25
@@ -80,20 +76,21 @@ DEFAULT_APK_PATH: Final[Path] = PROJECT_ROOT / "dist" / "AntiSpeak.apk"
 DEFAULT_APK_MANIFEST_PATH: Final[Path] = PROJECT_ROOT / "dist" / "apk_manifest.json"
 ANTIGRAVITY_BRAIN_DIR: Final[Path] = Path.home() / ".gemini" / "antigravity" / "brain"
 
-# Spoken prompt prefix instructing concise conversational replies
+# Spoken prompt prefix instructing concise conversational replies and live agent check-ins
 VOICE_SYSTEM_HINT: Final[str] = (
     "[Voice session via AntiSpeak — reply concisely in natural spoken prose without "
-    "heavy markdown or long code dumps unless asked. For longer tasks, you can call "
-    "antispeak_speak with keep_thinking=true and checkin_after_seconds to give a "
-    "natural time-estimate check-in.]"
+    "heavy markdown or long code dumps unless asked. AntiSpeak does not speak canned "
+    "acknowledgments; for tasks taking more than a few seconds, call antispeak_speak "
+    "with keep_thinking=true and checkin_after_seconds to give a brief natural "
+    "acknowledgment or time-estimate check-in.]"
 )
 
-# Prompt sent when a running task exceeds the staged 4s/6s/7s check-in schedule
+# Prompt sent silently when a running task exceeds the quiet ambient thinking window
 ETA_REQUEST_PROMPT: Final[str] = (
     "[AntiSpeak ETA check: the user is waiting on your current task. Estimate briefly "
     "how many seconds remain, call antispeak_speak with keep_thinking=true and "
-    "checkin_after_seconds=<seconds> to tell them when you'll check back in, then "
-    "continue your work.]"
+    "checkin_after_seconds=<seconds> to tell them in natural words when you'll check "
+    "back in, then continue your work.]"
 )
 
 

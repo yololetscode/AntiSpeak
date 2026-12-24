@@ -39,6 +39,8 @@ object ProtocolMessage {
     const val DEFAULT_LAN_PORT: Int = 8765
     const val DEFAULT_TTS_SAMPLE_RATE: Int = 22050
     const val INPUT_SAMPLE_RATE: Int = 16000
+    const val INPUT_MODE_ALWAYS_LISTENING: String = "always_listening"
+    const val INPUT_MODE_PUSH_TO_TALK: String = "push_to_talk"
 
     /** Parse an APK metadata JSON object into ApkUpdateInfo when valid. */
     fun parseApkUpdateInfo(obj: JSONObject?): ApkUpdateInfo? {
@@ -87,6 +89,21 @@ object ProtocolMessage {
 
     /** Encode a keepalive ping frame. */
     fun encodePing(): String = JSONObject().put("type", "ping").toString()
+
+    /** Encode an input_mode control frame syncing Always-Listening vs Push-to-Talk. */
+    fun encodeInputMode(pushToTalk: Boolean): String = JSONObject()
+        .put("type", "input_mode")
+        .put("mode", if (pushToTalk) INPUT_MODE_PUSH_TO_TALK else INPUT_MODE_ALWAYS_LISTENING)
+        .toString()
+
+    /** Encode a Push-to-Talk capture start frame. */
+    fun encodePttStart(): String = JSONObject().put("type", "ptt_start").toString()
+
+    /** Encode a Push-to-Talk capture end frame to transcribe buffered speech immediately. */
+    fun encodePttEnd(): String = JSONObject().put("type", "ptt_end").toString()
+
+    /** Encode a Push-to-Talk capture cancel frame (e.g., drag or double-tap menu). */
+    fun encodePttCancel(): String = JSONObject().put("type", "ptt_cancel").toString()
 
     /** Parse an antispeak://pair?host=...&port=...&code=...&fp=... URI string. */
     fun parsePairingUri(raw: String): PairingDeepLink? {

@@ -28,4 +28,16 @@ class ProtocolMessageTest {
         assertTrue(ProtocolMessage.encodeMute(true).contains("\"muted\":true"))
         assertTrue(ProtocolMessage.encodeBargeIn().contains("\"barge_in\""))
     }
+
+    @Test
+    fun encodesPushToTalkAndInputModeFrames() {
+        val pttMode = ProtocolMessage.encodeInputMode(pushToTalk = true)
+        val alwaysMode = ProtocolMessage.encodeInputMode(pushToTalk = false)
+        assertTrue(pttMode.contains("\"input_mode\""))
+        assertTrue(pttMode.contains("\"push_to_talk\""))
+        assertTrue(alwaysMode.contains("\"always_listening\""))
+        assertTrue(ProtocolMessage.encodePttStart().contains("\"ptt_start\""))
+        assertTrue(ProtocolMessage.encodePttEnd().contains("\"ptt_end\""))
+        assertTrue(ProtocolMessage.encodePttCancel().contains("\"ptt_cancel\""))
+    }
 }

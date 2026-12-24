@@ -239,8 +239,8 @@ def _is_conversational_clause(clause: str) -> bool:
     return False
 
 
-def should_skip_verbal_ack(text: str) -> bool:
-    """Return True for short greetings, thanks, or acknowledgements needing no verbal filler."""
+def is_conversational_utterance(text: str) -> bool:
+    """Return True for short greetings, thanks, or acknowledgements needing no ETA check-in."""
     words = _normalize_words(text)
     if not words or len(words) > CONVERSATIONAL_MAX_WORDS:
         return False
@@ -250,6 +250,10 @@ def should_skip_verbal_ack(text: str) -> bool:
     if len(clauses) <= 1:
         return False
     return all(_is_conversational_clause(part) for part in clauses)
+
+
+# Backward-compatible alias retained for callers checking conversational turns.
+should_skip_verbal_ack = is_conversational_utterance
 
 
 def parse_eta_seconds(

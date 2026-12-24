@@ -49,8 +49,6 @@ from server.voice_catalog import (
     save_voice_settings,
 )
 from server.voice_session import (
-    ACK_PHRASES,
-    CHECKIN_PHRASES,
     AudioChunkPacer,
     VoiceSessionHub,
 )
@@ -605,8 +603,8 @@ async def test_gpu_settings_endpoints_local_and_lan(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_voice_session_thinking_ack_checkin_and_clean_cancel() -> None:
-    """VoiceSessionHub plays immediate ack, ambient sound, check-in, and cancels cleanly."""
+async def test_voice_session_ambient_thinking_silent_eta_and_clean_cancel() -> None:
+    """VoiceSessionHub streams ambient thinking without canned speech and requests ETA silently."""
 
     class FakeWebSocket:
         def __init__(self) -> None:
@@ -672,7 +670,7 @@ async def test_voice_session_thinking_ack_checkin_and_clean_cancel() -> None:
         tts=tts,  # type: ignore[arg-type]
         bridge=bridge,  # type: ignore[arg-type]
         ambient_delay_s=0.05,
-        checkin_schedule_s=(0.08, 0.08, 0.08),
+        eta_request_delay_s=0.22,
         estimate_wait_s=0.50,
         max_thinking_s=2.0,
         tts_prebuffer_s=0.05,
@@ -694,31 +692,26 @@ async def test_voice_session_thinking_ack_checkin_and_clean_cancel() -> None:
     hub._history.clear()
 
     await hub._process_utterance(b"\x01\x00" * 320)
-    # Wait long enough for staged check-ins (3 stages) and the ETA request.
-    await asyncio.sleep(0.65)
+    # Wait past eta_request_delay_s: must stream ambient sound and silently request ETA with zero canned speech.
+    await asyncio.sleep(0.35)
 
-    assert len(tts.spoken_texts) == 3
-    assert tts.spoken_texts[0] in CHECKIN_PHRASES
-    assert tts.spoken_texts[1] in CHECKIN_PHRASES
-    assert "how much time is left" in tts.spoken_texts[2].lower()
+    assert tts.spoken_texts == []
     assert bridge.eta_requests == 1
-    # State must stay in thinking throughout ambient sound and check-ins.
+    # State must stay in thinking throughout ambient sound and silent ETA prompt.
     states_before_reply = [f["state"] for f in ws.json_frames if f.get("type") == "state"]
     assert "thinking" in states_before_reply
     assert "ai_speaking" not in states_before_reply
     # Only the real user turn may appear in transcript history (zero filler pollution).
     assert [entry["role"] for entry in hub._history] == ["user"]
-    assert len(ws.binary_chunks) >= 3
+    assert len(ws.binary_chunks) >= 2
 
-    # Real reply arrives: cancels thinking loop, emits tts_cancel if audio active, speaks reply.
+    # Real reply arrives: cancels thinking loop, emits tts_cancel if audio active, speaks natural reply first.
     await hub.speak_text("Deployment is healthy and running.")
     assert hub._tts_task is not None
     await hub._tts_task
-    count_after_reply = len(tts.spoken_texts)
     await asyncio.sleep(0.20)
-    # Confirm no stray check-ins fired after the real reply took over.
-    assert len(tts.spoken_texts) == count_after_reply
-    assert tts.spoken_texts[-1] == "Deployment is healthy and running."
+    # Confirm no stray canned phrases fired before or after the real reply took over.
+    assert tts.spoken_texts == ["Deployment is healthy and running."]
     assert [(e["role"], e["text"]) for e in hub._history] == [
         ("user", "Check the deployment status."),
         ("assistant", "Deployment is healthy and running."),
@@ -800,14 +793,19 @@ async def test_voice_session_paces_long_tts_stream() -> None:
 
 
 @pytest.mark.asyncio
-async def test_thinking_checkin_backoff_and_resume_thinking() -> None:
-    """Check-in interval backs off after two check-ins and keep_thinking resumes ambient audio."""
+async def test_live_agent_eta_checkin_resumes_ambient_without_canned_speech() -> None:
+    """Live agent antispeak_speak with keep_thinking resumes ambient audio and silently asks ETA."""
 
     class FakeTts:
         sample_rate = 24000
         engine = "kokoro"
 
-        async def synthesize_pcm_stream(self, _text: str):
+        def __init__(self) -> None:
+            self.spoken_texts: list[str] = []
+
+        async def synthesize_pcm_stream(self, text: str):
+            self.spoken_texts.append(text)
+
             async def _gen():
                 yield bytes(int(24000 * 0.04) * 2)
 
@@ -816,6 +814,13 @@ async def test_thinking_checkin_backoff_and_resume_thinking() -> None:
     class FakeBridge:
         mode = "agentapi"
         conversation_id = "conv-test"
+
+        def __init__(self) -> None:
+            self.eta_requests = 0
+
+        async def request_time_estimate(self) -> bool:
+            self.eta_requests += 1
+            return True
 
     class FakeWebSocket:
         def __init__(self) -> None:
@@ -828,25 +833,150 @@ async def test_thinking_checkin_backoff_and_resume_thinking() -> None:
         async def send_bytes(self, data: bytes) -> None:
             self.binary_chunks.append(data)
 
+    tts = FakeTts()
+    bridge = FakeBridge()
     hub = VoiceSessionHub(
         stt=object(),  # type: ignore[arg-type]
-        tts=FakeTts(),  # type: ignore[arg-type]
-        bridge=FakeBridge(),  # type: ignore[arg-type]
+        tts=tts,  # type: ignore[arg-type]
+        bridge=bridge,  # type: ignore[arg-type]
         ambient_delay_s=0.0,
-        checkin_schedule_s=(0.06, 0.08, 0.10),
+        eta_request_delay_s=0.20,
         estimate_wait_s=0.20,
         tts_prebuffer_s=0.02,
         thinking_prebuffer_s=0.02,
     )
     ws = FakeWebSocket()
     await hub.attach_websocket(ws, "Pixel Test")  # type: ignore[arg-type]
-    await hub.speak_text("Should take about 20 seconds.", resume_thinking=True, next_checkin_s=0.12)
+    await hub.speak_text(
+        "Sure, let me take care of that — about 20 seconds.",
+        resume_thinking=True,
+        next_checkin_s=0.10,
+    )
     assert hub._tts_task is not None
     await hub._tts_task
-    await asyncio.sleep(0.06)
+    await asyncio.sleep(0.18)
     assert hub._state == "thinking"
     assert len(ws.binary_chunks) >= 2
+    assert bridge.eta_requests == 1
+    # Only the live agent's natural message may be spoken — zero canned ETA filler speech.
+    assert tts.spoken_texts == ["Sure, let me take care of that — about 20 seconds."]
     await hub.cancel_tts()
+
+
+@pytest.mark.asyncio
+async def test_first_turn_new_conversation_and_greeting_emit_no_canned_ack() -> None:
+    """First spoken output on a brand-new conversation or greeting is always the natural reply."""
+
+    class FakeWebSocket:
+        def __init__(self) -> None:
+            self.json_frames: list[dict[str, object]] = []
+            self.binary_chunks: list[bytes] = []
+
+        async def send_text(self, text: str) -> None:
+            self.json_frames.append(json.loads(text))
+
+        async def send_bytes(self, data: bytes) -> None:
+            self.binary_chunks.append(data)
+
+    class FakeStt:
+        def __init__(self, transcript: str) -> None:
+            self._transcript = transcript
+
+        def transcribe_pcm16(self, _pcm: bytes) -> str:
+            return self._transcript
+
+        def get_acceleration_state(self) -> dict[str, object]:
+            return {"gpuEnabled": True, "gpuAvailable": True, "whisperDevice": "cuda"}
+
+    class FakeTts:
+        sample_rate = 24000
+        engine = "kokoro"
+
+        def __init__(self) -> None:
+            self.spoken_texts: list[str] = []
+
+        def get_voice_state(self) -> dict[str, object]:
+            return {
+                "engine": "kokoro",
+                "active": {"engine": "kokoro", "voiceLabel": "Heart", "styleLabel": "Natural"},
+            }
+
+        async def synthesize_pcm_stream(self, text: str):
+            self.spoken_texts.append(text)
+
+            async def _gen():
+                yield bytes(int(24000 * 0.04) * 2)
+
+            return self.sample_rate, _gen()
+
+    class NewConversationBridge:
+        mode = "agentapi"
+
+        def __init__(self) -> None:
+            self.conversation_id: str | None = None
+            self.eta_requests = 0
+
+        async def send_user_utterance(self, _text: str) -> dict[str, str]:
+            self.conversation_id = "conv-brand-new"
+            return {"status": "sent", "conversationId": self.conversation_id}
+
+        async def request_time_estimate(self) -> bool:
+            self.eta_requests += 1
+            return True
+
+    # 1. Brand-new conversation opened with a task request: ambient pulse only, zero canned ack.
+    ws_task = FakeWebSocket()
+    tts_task = FakeTts()
+    bridge_task = NewConversationBridge()
+    hub_task = VoiceSessionHub(
+        stt=FakeStt("Can you update AntiSpeak and run the tests?"),  # type: ignore[arg-type]
+        tts=tts_task,  # type: ignore[arg-type]
+        bridge=bridge_task,  # type: ignore[arg-type]
+        ambient_delay_s=0.03,
+        eta_request_delay_s=0.50,
+        estimate_wait_s=0.20,
+        max_thinking_s=2.0,
+        tts_prebuffer_s=0.02,
+        thinking_prebuffer_s=0.02,
+    )
+    await hub_task.attach_websocket(ws_task, "Pixel Test")  # type: ignore[arg-type]
+    await hub_task._process_utterance(b"\x01\x00" * 320)
+    await asyncio.sleep(0.15)
+    assert tts_task.spoken_texts == []
+    assert len(ws_task.binary_chunks) >= 1
+    assert bridge_task.eta_requests == 0
+
+    await hub_task.speak_text("Sure, let me take care of that for you.")
+    assert hub_task._tts_task is not None
+    await hub_task._tts_task
+    assert tts_task.spoken_texts == ["Sure, let me take care of that for you."]
+
+    # 2. Brand-new conversation opened with a greeting: ambient pulse only, zero canned ack or ETA.
+    ws_greet = FakeWebSocket()
+    tts_greet = FakeTts()
+    bridge_greet = NewConversationBridge()
+    hub_greet = VoiceSessionHub(
+        stt=FakeStt("Hey Gemini, are you there?"),  # type: ignore[arg-type]
+        tts=tts_greet,  # type: ignore[arg-type]
+        bridge=bridge_greet,  # type: ignore[arg-type]
+        ambient_delay_s=0.03,
+        eta_request_delay_s=0.08,
+        estimate_wait_s=0.20,
+        max_thinking_s=2.0,
+        tts_prebuffer_s=0.02,
+        thinking_prebuffer_s=0.02,
+    )
+    await hub_greet.attach_websocket(ws_greet, "Pixel Test")  # type: ignore[arg-type]
+    await hub_greet._process_utterance(b"\x01\x00" * 320)
+    await asyncio.sleep(0.15)
+    assert tts_greet.spoken_texts == []
+    assert bridge_greet.eta_requests == 0
+    assert len(ws_greet.binary_chunks) >= 1
+
+    await hub_greet.speak_text("Hey! I'm right here, what are we working on?")
+    assert hub_greet._tts_task is not None
+    await hub_greet._tts_task
+    assert tts_greet.spoken_texts == ["Hey! I'm right here, what are we working on?"]
 
 
 def test_turn_ending_heuristics_and_merge() -> None:
@@ -1158,8 +1288,12 @@ async def test_apk_update_endpoints_and_push(tmp_path: Path, monkeypatch: pytest
 
 
 def test_conversational_skip_and_eta_parsing() -> None:
-    """Short greetings/thanks/acknowledgements skip verbal ack and ETAs parse cleanly."""
-    from server.turn_ending import parse_eta_seconds, should_skip_verbal_ack
+    """Short greetings/thanks/acknowledgements skip ETA prompts and ETAs parse cleanly."""
+    from server.turn_ending import (
+        is_conversational_utterance,
+        parse_eta_seconds,
+        should_skip_verbal_ack,
+    )
 
     for phrase in (
         "Hello",
@@ -1172,6 +1306,7 @@ def test_conversational_skip_and_eta_parsing() -> None:
         "Makes sense.",
         "Good morning!",
     ):
+        assert is_conversational_utterance(phrase) is True, phrase
         assert should_skip_verbal_ack(phrase) is True, phrase
 
     for task in (
@@ -1180,6 +1315,7 @@ def test_conversational_skip_and_eta_parsing() -> None:
         "Run the unit tests please.",
         "What is the weather in Chicago?",
     ):
+        assert is_conversational_utterance(task) is False, task
         assert should_skip_verbal_ack(task) is False, task
 
     assert parse_eta_seconds("I'll check back in 20 seconds.") == 20.0
@@ -1249,7 +1385,7 @@ async def test_conversational_turn_uses_ambient_only_without_verbal_ack() -> Non
         tts=tts,  # type: ignore[arg-type]
         bridge=FakeBridge(),  # type: ignore[arg-type]
         ambient_delay_s=0.02,
-        checkin_schedule_s=(0.04, 0.04, 0.04),
+        eta_request_delay_s=0.08,
         estimate_wait_s=0.10,
         max_thinking_s=1.0,
         thinking_prebuffer_s=0.02,

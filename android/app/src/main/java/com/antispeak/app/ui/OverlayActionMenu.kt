@@ -18,6 +18,7 @@ class OverlayActionMenu(
     private val context: Context,
     private val windowManager: WindowManager,
     private val onToggleMute: () -> Unit,
+    private val onTogglePushToTalk: () -> Unit,
     private val onOpenSettings: () -> Unit,
     private val onClose: () -> Unit,
 ) {
@@ -32,14 +33,15 @@ class OverlayActionMenu(
         private const val BUTTON_MIN_HEIGHT_DP = 44f
         private const val GAP_DP = 6f
         private const val ANCHOR_OFFSET_DP = 8f
-        private const val MENU_ESTIMATED_HEIGHT_DP = 164f
-        private const val MENU_ESTIMATED_WIDTH_DP = 156f
+        private const val MENU_ESTIMATED_HEIGHT_DP = 216f
+        private const val MENU_ESTIMATED_WIDTH_DP = 176f
         private const val LABEL_TEXT_SP = 14f
 
         private val SURFACE_COLOR = Color.parseColor("#EB111827")
         private val BORDER_COLOR = Color.parseColor("#38FFFFFF")
         private val ACTIVE_TEXT_COLOR = Color.parseColor("#F8FAFC")
         private val MUTED_TINT_COLOR = Color.parseColor("#F59E0B")
+        private val PTT_TINT_COLOR = Color.parseColor("#A78BFA")
         private val CLOSE_RED_COLOR = Color.parseColor("#EA4335")
         private val BUTTON_BG_COLOR = Color.parseColor("#1FFFFFFF")
         private val CLOSE_BG_COLOR = Color.parseColor("#24EA4335")
@@ -55,10 +57,10 @@ class OverlayActionMenu(
         runCatching { windowManager.removeView(current) }
     }
 
-    /** Show the Mute/Unmute and Close action menu anchored next to the ribbon overlay. */
-    fun show(anchorParams: WindowManager.LayoutParams, isMuted: Boolean) {
+    /** Show the Mute/Unmute, Input Mode, Settings, and Close action menu anchored to the ribbon. */
+    fun show(anchorParams: WindowManager.LayoutParams, isMuted: Boolean, pushToTalk: Boolean = false) {
         dismiss()
-        val container = buildMenuView(isMuted)
+        val container = buildMenuView(isMuted, pushToTalk)
         val density = context.resources.displayMetrics.density
         val screenWidth = context.resources.displayMetrics.widthPixels
         val screenHeight = context.resources.displayMetrics.heightPixels
@@ -93,7 +95,7 @@ class OverlayActionMenu(
 
     private fun dp(value: Float): Int = (value * context.resources.displayMetrics.density).toInt()
 
-    private fun buildMenuView(isMuted: Boolean): View {
+    private fun buildMenuView(isMuted: Boolean, pushToTalk: Boolean): View {
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             minimumWidth = dp(MENU_ESTIMATED_WIDTH_DP)
@@ -125,6 +127,17 @@ class OverlayActionMenu(
             dismiss()
             onToggleMute()
         }
+        val modeLabel = context.getString(
+            if (pushToTalk) R.string.action_mode_always_listen else R.string.action_mode_ptt,
+        )
+        val modeButton = buildActionButton(
+            label = modeLabel,
+            textColor = if (pushToTalk) PTT_TINT_COLOR else ACTIVE_TEXT_COLOR,
+            backgroundColor = BUTTON_BG_COLOR,
+        ) {
+            dismiss()
+            onTogglePushToTalk()
+        }
         val settingsButton = buildActionButton(
             label = context.getString(R.string.action_settings),
             textColor = ACTIVE_TEXT_COLOR,
@@ -142,7 +155,7 @@ class OverlayActionMenu(
             onClose()
         }
 
-        val itemParams = LinearLayout.LayoutParams(
+        fun makeMarginParams(): LinearLayout.LayoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT,
         ).apply { topMargin = dp(GAP_DP) }
@@ -154,14 +167,9 @@ class OverlayActionMenu(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ),
         )
-        root.addView(settingsButton, itemParams)
-        root.addView(
-            closeButton,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(GAP_DP) },
-        )
+        root.addView(modeButton, makeMarginParams())
+        root.addView(settingsButton, makeMarginParams())
+        root.addView(closeButton, makeMarginParams())
         return root
     }
 

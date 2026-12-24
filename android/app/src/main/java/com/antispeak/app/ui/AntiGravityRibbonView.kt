@@ -44,6 +44,7 @@ class AntiGravityRibbonView(context: Context) : View(context) {
 
     private var activeGradient: LinearGradient? = null
     private var state: VoiceState = VoiceState.CONNECTING
+    private var pushToTalkStandby = false
     private var phase = 0f
     private var targetLevel = 0f
     private var smoothedLevel = 0f
@@ -78,6 +79,7 @@ class AntiGravityRibbonView(context: Context) : View(context) {
         )
         private val SPECTRUM_POSITIONS = floatArrayOf(0f, 0.24f, 0.48f, 0.70f, 0.88f, 1f)
         private val MUTED_COLOR = Color.parseColor("#537FC4")
+        private val PTT_STANDBY_COLOR = Color.parseColor("#7B61FF")
     }
 
     init {
@@ -89,6 +91,13 @@ class AntiGravityRibbonView(context: Context) : View(context) {
     /** Update the current voice state driving wave amplitude, speed, and color. */
     fun setVoiceState(newState: VoiceState) {
         state = newState
+        invalidate()
+    }
+
+    /** Toggle calm violet standby rendering when Push-to-Talk is idle between presses. */
+    fun setPushToTalkStandby(standby: Boolean) {
+        if (pushToTalkStandby == standby) return
+        pushToTalkStandby = standby
         invalidate()
     }
 
@@ -145,20 +154,34 @@ class AntiGravityRibbonView(context: Context) : View(context) {
         shader?.setLocalMatrix(gradientMatrix)
 
         val isMuted = state == VoiceState.MUTED
-        val amplitudePx = computeAmplitudePx()
+        val isPttStandby = pushToTalkStandby && state == VoiceState.LISTENING
+        val solidColor = when {
+            isMuted -> MUTED_COLOR
+            isPttStandby -> PTT_STANDBY_COLOR
+            else -> null
+        }
+        val amplitudePx = computeAmplitudePx(isPttStandby)
         val waveSpeed = if (state == VoiceState.THINKING) 2.2f else 1.0f
 
-        outerGlowPaint.shader = if (isMuted) null else shader
-        outerGlowPaint.color = if (isMuted) MUTED_COLOR else Color.WHITE
-        outerGlowPaint.alpha = computeGlowAlpha(isMuted)
+        outerGlowPaint.shader = if (solidColor != null) null else shader
+        outerGlowPaint.color = solidColor ?: Color.WHITE
+        outerGlowPaint.alpha = computeGlowAlpha(isMuted, isPttStandby)
         outerGlowPaint.strokeWidth = 10f * density
 
-        midRibbonPaint.shader = if (isMuted) null else shader
-        midRibbonPaint.color = if (isMuted) MUTED_COLOR else Color.WHITE
-        midRibbonPaint.alpha = if (isMuted) 140 else 235
+        midRibbonPaint.shader = if (solidColor != null) null else shader
+        midRibbonPaint.color = solidColor ?: Color.WHITE
+        midRibbonPaint.alpha = when {
+            isMuted -> 140
+            isPttStandby -> 195
+            else -> 235
+        }
         midRibbonPaint.strokeWidth = 4.2f * density
 
-        coreFilamentPaint.alpha = if (isMuted) 80 else 195
+        coreFilamentPaint.alpha = when {
+            isMuted -> 80
+            isPttStandby -> 135
+            else -> 195
+        }
         coreFilamentPaint.strokeWidth = 1.6f * density
 
         // Draw three gently offset sinusoidal ribbon strands.
@@ -166,7 +189,7 @@ class AntiGravityRibbonView(context: Context) : View(context) {
         canvas.drawPath(ribbonPath, outerGlowPaint)
 
         drawWavePath(padX, spanX, centerY, amplitudePx * 0.72f, phase * waveSpeed + 1.3f, 2.3f, 0.25f)
-        outerGlowPaint.alpha = computeGlowAlpha(isMuted) / 2
+        outerGlowPaint.alpha = computeGlowAlpha(isMuted, isPttStandby) / 2
         canvas.drawPath(ribbonPath, outerGlowPaint)
 
         drawWavePath(padX, spanX, centerY, amplitudePx, phase * waveSpeed, 1.8f, 0f)
@@ -176,7 +199,8 @@ class AntiGravityRibbonView(context: Context) : View(context) {
         canvas.drawPath(ribbonPath, coreFilamentPaint)
     }
 
-    private fun computeAmplitudePx(): Float {
+    private fun computeAmplitudePx(isPttStandby: Boolean): Float {
+        if (isPttStandby) return 2.5f * density
         val base = when (state) {
             VoiceState.CONNECTING -> 2.4f
             VoiceState.LISTENING -> 3.6f
@@ -189,9 +213,10 @@ class AntiGravityRibbonView(context: Context) : View(context) {
         return base * density
     }
 
-    private fun computeGlowAlpha(isMuted: Boolean): Int {
+    private fun computeGlowAlpha(isMuted: Boolean, isPttStandby: Boolean): Int {
         if (isMuted) return 80
         val pulse = (sin(phase) * 0.5f + 0.5f)
+        if (isPttStandby) return (110 + pulse * 35).toInt()
         return when (state) {
             VoiceState.CONNECTING -> (95 + pulse * 65).toInt()
             VoiceState.AI_SPEAKING, VoiceState.USER_SPEAKING -> (180 + smoothedLevel * 65).toInt().coerceAtMost(245)

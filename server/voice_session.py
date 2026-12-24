@@ -16,11 +16,13 @@ from fastapi import WebSocket
 
 from server.antigravity_bridge import AntigravityBridge
 from server.config import (
+    INPUT_FRAME_BYTES,
+    INPUT_FRAME_MS,
     INPUT_SAMPLE_RATE,
     INPUT_SAMPLE_WIDTH,
     THINKING_AMBIENT_DELAY_SECONDS,
-    THINKING_CHECKIN_SCHEDULE_SECONDS,
     THINKING_ESTIMATE_WAIT_SECONDS,
+    THINKING_ETA_REQUEST_DELAY_SECONDS,
     THINKING_MAX_DURATION_SECONDS,
     THINKING_MAX_ETA_SECONDS,
     THINKING_MIN_ETA_SECONDS,
@@ -29,6 +31,7 @@ from server.config import (
     TTS_PREBUFFER_SECONDS,
     TURN_CONTINUATION_GRACE_SECONDS,
     TURN_MAX_MERGED_PARTS,
+    VAD_MAX_UTTERANCE_MS,
 )
 from server.speech_text import sanitize_for_speech
 from server.context_compactor import (
@@ -43,36 +46,21 @@ from server.stt import WhisperTranscriber
 from server.thinking_sound import iter_thinking_chunks
 from server.tts import SpeechSynthesizer
 from server.turn_ending import (
+    is_conversational_utterance,
     is_incomplete_utterance,
     merge_utterance_parts,
     parse_eta_seconds,
-    should_skip_verbal_ack,
 )
+from server.usage_tracker import AntigravityQuotaProbe
 from server.vad import VoiceActivityDetector
 
 LOGGER: Final[logging.Logger] = logging.getLogger("antispeak.session")
 MAX_TRANSCRIPT_HISTORY: Final[int] = 40
 PACING_MAX_SLEEP_STEP_SECONDS: Final[float] = 0.05
-
-# Concise conversational acknowledgments retained for compatibility
-ACK_PHRASES: Final[tuple[str, ...]] = (
-    "Hold on, let me get that.",
-    "Bear with me a moment, looking into that.",
-    "One moment, checking on that.",
-    "Got it, give me just a second.",
-)
-
-# Staged progress check-ins spoken while waiting for longer Antigravity tasks
-CHECKIN_PHRASES: Final[tuple[str, ...]] = (
-    "Still working on that.",
-    "Checking a few more details.",
-    "Almost there, hang tight.",
-)
-
-# Spoken once after the staged check-ins before asking the agent for an ETA
-ETA_CHECKIN_PHRASE: Final[str] = (
-    "This is taking a little longer. Let me check how much time is left."
-)
+INPUT_MODE_ALWAYS_LISTENING: Final[str] = "always_listening"
+INPUT_MODE_PUSH_TO_TALK: Final[str] = "push_to_talk"
+PTT_MIN_AUDIO_BYTES: Final[int] = INPUT_FRAME_BYTES * 5
+PTT_MAX_AUDIO_BYTES: Final[int] = INPUT_FRAME_BYTES * max(1, VAD_MAX_UTTERANCE_MS // INPUT_FRAME_MS)
 
 
 @asynccontextmanager
@@ -151,7 +139,7 @@ class VoiceSessionHub:
         tts: SpeechSynthesizer,
         bridge: AntigravityBridge,
         ambient_delay_s: float = THINKING_AMBIENT_DELAY_SECONDS,
-        checkin_schedule_s: tuple[float, ...] = THINKING_CHECKIN_SCHEDULE_SECONDS,
+        eta_request_delay_s: float = THINKING_ETA_REQUEST_DELAY_SECONDS,
         estimate_wait_s: float = THINKING_ESTIMATE_WAIT_SECONDS,
         max_thinking_s: float = THINKING_MAX_DURATION_SECONDS,
         tts_prebuffer_s: float = TTS_PREBUFFER_SECONDS,
@@ -162,12 +150,13 @@ class VoiceSessionHub:
         settings_path: Path | None = None,
         compactor: VoiceContextCompactor | None = None,
         idle_check_interval_s: float = IDLE_CHECK_INTERVAL_SECONDS,
+        quota_probe: AntigravityQuotaProbe | None = None,
     ) -> None:
         self._stt = stt
         self._tts = tts
         self._bridge = bridge
         self._ambient_delay_s = max(0.0, ambient_delay_s)
-        self._checkin_schedule_s = tuple(max(0.02, float(step)) for step in checkin_schedule_s)
+        self._eta_request_delay_s = max(0.02, float(eta_request_delay_s))
         self._estimate_wait_s = max(0.02, estimate_wait_s)
         self._max_thinking_s = max(0.05, max_thinking_s)
         self._tts_prebuffer_s = max(0.0, tts_prebuffer_s)
@@ -178,11 +167,16 @@ class VoiceSessionHub:
         self._settings_path = settings_path
         self._idle_check_interval_s = max(0.05, float(idle_check_interval_s))
         self._compactor = compactor or self._build_compactor(settings_path)
+        self._quota_probe = quota_probe or AntigravityQuotaProbe()
         self._ws: WebSocket | None = None
         self._device_name: str = ""
         self._connected_at: float | None = None
         self._state: str = "idle"
         self._muted: bool = False
+        self._input_mode: str = INPUT_MODE_ALWAYS_LISTENING
+        self._ptt_active: bool = False
+        self._ptt_frames: list[bytes] = []
+        self._ptt_buffered_bytes: int = 0
         self._user_speaking: bool = False
         self._ai_speaking: bool = False
         self._ambient_playing: bool = False
@@ -195,8 +189,6 @@ class VoiceSessionHub:
         self._pending_parts: list[str] = []
         self._turn_seq: int = 0
         self._audio_seq: int = 0
-        self._ack_cursor: int = 0
-        self._checkin_cursor: int = 0
         self._send_lock = asyncio.Lock()
         self._stt_lock = asyncio.Lock()
         self._history: deque[dict[str, Any]] = deque(maxlen=MAX_TRANSCRIPT_HISTORY)
@@ -226,11 +218,11 @@ class VoiceSessionHub:
 
     @property
     def _is_audio_playing(self) -> bool:
-        """True while real TTS, filler speech, or ambient thinking sound is playing."""
+        """True while assistant TTS or ambient thinking sound is playing."""
         return self._ai_speaking or self._ambient_playing
 
     def _has_active_thinking(self) -> bool:
-        """True while the background thinking acknowledgment/check-in loop is active."""
+        """True while the background ambient thinking and ETA loop is active."""
         return self._thinking_task is not None and not self._thinking_task.done()
 
     def _has_active_continuation(self) -> bool:
@@ -239,7 +231,12 @@ class VoiceSessionHub:
 
     def _check_voice_activity_guard(self) -> ActivityGuardResult:
         """Return busy whenever speech capture, STT, TTS, thinking, or reply wait is active."""
-        if self._user_speaking or self._vad.is_active or self._state == "user_speaking":
+        if (
+            self._user_speaking
+            or self._ptt_active
+            or self._vad.is_active
+            or self._state == "user_speaking"
+        ):
             return ActivityGuardResult(busy=True, reason="user_speaking")
         if self._pending_parts or self._has_active_continuation():
             return ActivityGuardResult(busy=True, reason="pending_utterance")
@@ -338,6 +335,24 @@ class VoiceSessionHub:
         """Return active voice auto-compaction configuration and live telemetry."""
         return self._compactor.get_state(activity_guard=self.check_activity_guard)
 
+    def _build_usage_payload(self, quota: dict[str, Any]) -> dict[str, Any]:
+        """Combine live voice session metrics with the official Antigravity quota snapshot."""
+        payload = self._compactor.get_session_usage()
+        payload["inputMode"] = self._input_mode
+        payload["bridgeMode"] = self._bridge.mode
+        payload["conversationId"] = self._bridge.conversation_id
+        payload["quota"] = quota
+        return payload
+
+    def get_usage_state(self) -> dict[str, Any]:
+        """Return live session usage and cached official quota without blocking the loop."""
+        return self._build_usage_payload(self._quota_probe.get_cached_snapshot())
+
+    async def refresh_usage_state(self, force: bool = False) -> dict[str, Any]:
+        """Return live session usage after refreshing the cached official quota probe."""
+        quota = await asyncio.to_thread(self._quota_probe.refresh_sync, force)
+        return self._build_usage_payload(quota)
+
     async def update_compaction_settings(
         self,
         enabled: bool | None = None,
@@ -369,6 +384,8 @@ class VoiceSessionHub:
             "connectedAt": self._connected_at if self.is_connected else None,
             "state": self._state,
             "muted": self._muted,
+            "inputMode": self._input_mode,
+            "pttActive": self._ptt_active,
             "conversationId": self._bridge.conversation_id,
             "bridgeMode": self._bridge.mode,
             "whisperDevice": accel["whisperDevice"],
@@ -377,7 +394,9 @@ class VoiceSessionHub:
             "talkModelLabel": ag_models["talkLabel"],
             "codingModelLabel": ag_models["codingLabel"],
             "autoCompactEnabled": compaction["enabled"],
+            "sessionTurns": compaction["sessionTurns"],
             "turnsSinceCompaction": compaction["turnsSinceCompaction"],
+            "contextFullnessPercent": compaction["contextFullnessPercent"],
             "compactionCount": compaction["compactionCount"],
             "ttsEngine": active_voice.get("engine", self._tts.engine),
             "voiceLabel": active_voice["voiceLabel"],
@@ -466,6 +485,8 @@ class VoiceSessionHub:
         self._device_name = device_name
         self._connected_at = time.time()
         self._muted = False
+        self._input_mode = INPUT_MODE_ALWAYS_LISTENING
+        self._reset_ptt_buffer()
         self._user_speaking = False
         await self._cancel_continuation(clear_parts=True)
         self._vad.reset()
@@ -515,6 +536,7 @@ class VoiceSessionHub:
         """Clean up state and stop active thinking or TTS audio on disconnect."""
         if self._ws is not ws:
             return
+        self._reset_ptt_buffer()
         self._user_speaking = False
         await self._cancel_continuation(clear_parts=True)
         await self.cancel_tts()
@@ -607,14 +629,93 @@ class VoiceSessionHub:
         self._state = state
         await self._send_json({"type": "state", "state": state})
 
+    def _reset_ptt_buffer(self) -> None:
+        """Clear active Push-to-Talk capture state and accumulated PCM frames."""
+        self._ptt_active = False
+        self._ptt_frames.clear()
+        self._ptt_buffered_bytes = 0
+
+    async def _handle_input_mode(self, raw_mode: Any) -> None:
+        """Switch between Always-Listening VAD and Push-to-Talk capture cleanly."""
+        normalized = str(raw_mode or "").strip().lower()
+        next_mode = (
+            INPUT_MODE_PUSH_TO_TALK
+            if normalized == INPUT_MODE_PUSH_TO_TALK
+            else INPUT_MODE_ALWAYS_LISTENING
+        )
+        was_ptt = self._ptt_active
+        self._input_mode = next_mode
+        self._reset_ptt_buffer()
+        self._vad.reset()
+        if was_ptt:
+            self._user_speaking = False
+            await self._handle_empty_transcript()
+
+    async def _handle_ptt_start(self) -> None:
+        """Begin Push-to-Talk capture, interrupting active playback when needed."""
+        if self._muted:
+            return
+        self._reset_ptt_buffer()
+        self._ptt_active = True
+        self._user_speaking = True
+        self._compactor.touch_activity()
+        await self._cancel_continuation(clear_parts=False)
+        self._vad.reset()
+        if self._is_audio_playing or self._has_active_thinking():
+            await self.cancel_tts()
+        await self._set_state("user_speaking")
+
+    async def _handle_ptt_end(self) -> None:
+        """Finish Push-to-Talk capture and transcribe buffered PCM immediately."""
+        if not self._ptt_active:
+            return
+        audio = b"".join(self._ptt_frames)
+        self._reset_ptt_buffer()
+        self._user_speaking = False
+        self._compactor.touch_activity()
+        self._vad.reset()
+        if len(audio) >= PTT_MIN_AUDIO_BYTES:
+            asyncio.create_task(self._process_utterance(audio, force_dispatch=True))
+            return
+        await self._handle_empty_transcript()
+
+    async def _handle_ptt_cancel(self) -> None:
+        """Abort Push-to-Talk capture without transcribing (e.g., drag or double-tap)."""
+        if not self._ptt_active:
+            return
+        self._reset_ptt_buffer()
+        self._user_speaking = False
+        self._vad.reset()
+        await self._handle_empty_transcript()
+
+    async def _handle_ptt_audio_frame(self, pcm_bytes: bytes) -> None:
+        """Buffer incoming PCM frames during active Push-to-Talk up to the max duration."""
+        self._ptt_frames.append(pcm_bytes)
+        self._ptt_buffered_bytes += len(pcm_bytes)
+        if self._ptt_buffered_bytes >= PTT_MAX_AUDIO_BYTES:
+            await self._handle_ptt_end()
+
     async def handle_control(self, message: dict[str, Any]) -> None:
         """Process an incoming JSON control message from the Android app."""
         kind = str(message.get("type") or "")
         if kind == "ping":
             await self._send_json({"type": "pong", "ts": time.time()})
             return
+        if kind == "input_mode":
+            await self._handle_input_mode(message.get("mode"))
+            return
+        if kind == "ptt_start":
+            await self._handle_ptt_start()
+            return
+        if kind == "ptt_end":
+            await self._handle_ptt_end()
+            return
+        if kind == "ptt_cancel":
+            await self._handle_ptt_cancel()
+            return
         if kind == "mute":
             self._muted = bool(message.get("muted", False))
+            self._reset_ptt_buffer()
             self._user_speaking = False
             self._awaiting_reply = False
             self._compactor.touch_activity()
@@ -625,6 +726,7 @@ class VoiceSessionHub:
             await self._set_state("muted" if self._muted else "listening")
             return
         if kind == "barge_in":
+            self._reset_ptt_buffer()
             self._user_speaking = False
             self._awaiting_reply = False
             self._compactor.touch_activity()
@@ -635,6 +737,9 @@ class VoiceSessionHub:
             return
         if kind == "end_utterance":
             self._compactor.touch_activity()
+            if self._ptt_active:
+                await self._handle_ptt_end()
+                return
             audio = self._vad.force_flush()
             self._user_speaking = False
             if audio:
@@ -652,8 +757,14 @@ class VoiceSessionHub:
             await self._send_json({"type": "settings_updated", **state})
 
     async def handle_audio_frame(self, pcm_bytes: bytes) -> None:
-        """Run VAD on an incoming 16 kHz PCM16 frame and handle speech events."""
+        """Route incoming 16 kHz PCM16 audio to PTT capture or always-on VAD."""
         if self._muted or not pcm_bytes:
+            return
+        if self._ptt_active:
+            await self._handle_ptt_audio_frame(pcm_bytes)
+            return
+        if self._input_mode == INPUT_MODE_PUSH_TO_TALK:
+            # Drop stray audio when Push-to-Talk is idle so ambient room noise never triggers turns.
             return
         # Apply elevated barge-in gating only during spoken TTS, not soft ambient pulses.
         event = self._vad.process_frame(pcm_bytes, ai_speaking=self._ai_speaking)
@@ -769,7 +880,7 @@ class VoiceSessionHub:
         """Start thinking feedback when bridged and deliver the user turn to Antigravity."""
         turn_id: int | None = None
         if self._bridge.mode == "agentapi" and self.is_connected and not self._muted:
-            ambient_only = should_skip_verbal_ack(transcript)
+            ambient_only = is_conversational_utterance(transcript)
             turn_id = self._start_thinking_loop(ambient_only=ambient_only)
         had_pending_handoff = self._compactor.peek_pending_handoff() is not None
         result = await self._bridge.send_user_utterance(transcript)
@@ -820,7 +931,7 @@ class VoiceSessionHub:
             pass
 
     async def cancel_tts(self) -> None:
-        """Interrupt active TTS, filler speech, or thinking audio and notify the phone."""
+        """Interrupt active TTS or ambient thinking audio and notify the phone."""
         self._turn_seq += 1
         self._audio_seq += 1
         was_playing = self._is_audio_playing
@@ -840,24 +951,12 @@ class VoiceSessionHub:
         await self._cancel_task(thinking_task)
         await self._cancel_task(tts_task)
 
-    def _next_ack_phrase(self) -> str:
-        """Select the next rotating immediate acknowledgment phrase."""
-        phrase = ACK_PHRASES[self._ack_cursor % len(ACK_PHRASES)]
-        self._ack_cursor += 1
-        return phrase
-
-    def _next_checkin_phrase(self) -> str:
-        """Select the next rotating periodic check-in phrase."""
-        phrase = CHECKIN_PHRASES[self._checkin_cursor % len(CHECKIN_PHRASES)]
-        self._checkin_cursor += 1
-        return phrase
-
     def _start_thinking_loop(
         self,
         ambient_only: bool = False,
         custom_wait_s: float | None = None,
     ) -> int:
-        """Launch the background ambient sound and staged check-in task."""
+        """Launch the background ambient thinking and silent ETA prompt task."""
         self._turn_seq += 1
         turn_id = self._turn_seq
         self._thinking_task = asyncio.create_task(
@@ -889,57 +988,47 @@ class VoiceSessionHub:
         except Exception as exc:
             LOGGER.warning("Failed to request ETA from bridge: %s", exc)
 
-    async def _run_ambient_only_loop(self, turn_id: int, started_at: float) -> None:
-        """Stream only gentle ambient thinking pulses for greetings and quick acknowledgements."""
-        if self._ambient_delay_s > 0.0:
-            await asyncio.sleep(min(self._ambient_delay_s, self._remaining_thinking_s(started_at)))
+    async def _sleep_ambient_lead_in(self, max_wait_s: float) -> float:
+        """Pause briefly in silence before ambient pulses so fast replies start cleanly."""
+        lead_silence = min(self._ambient_delay_s, max_wait_s)
+        if lead_silence <= 0.0:
+            return 0.0
+        await asyncio.sleep(lead_silence)
+        return lead_silence
+
+    async def _stream_ambient_until_done(self, turn_id: int, started_at: float) -> None:
+        """Stream subtle ambient thinking pulses until cancelled or max thinking elapses."""
         while self._can_continue_thinking(turn_id, started_at):
-            wait_window = min(self._estimate_wait_s, self._remaining_thinking_s(started_at))
-            await self._stream_thinking_sound(wait_window)
+            quiet_window = min(self._estimate_wait_s, self._remaining_thinking_s(started_at))
+            if quiet_window <= 0.0:
+                return
+            await self._stream_thinking_sound(quiet_window)
+
+    async def _run_ambient_only_loop(self, turn_id: int, started_at: float) -> None:
+        """Stream only gentle ambient thinking pulses without requesting an agent ETA."""
+        await self._sleep_ambient_lead_in(self._remaining_thinking_s(started_at))
+        if not self._can_continue_thinking(turn_id, started_at):
+            return
+        await self._stream_ambient_until_done(turn_id, started_at)
 
     async def _run_eta_wait_loop(
         self,
         turn_id: int,
         started_at: float,
-        custom_wait_s: float,
+        wait_s: float,
+        include_lead_silence: bool = False,
     ) -> None:
-        """Wait quietly for an agent-provided ETA, then check in once and keep ambient audio."""
-        wait_window = min(custom_wait_s, self._remaining_thinking_s(started_at))
-        await self._stream_thinking_sound(wait_window)
+        """Stream ambient pulses until wait_s elapses, then silently prompt the agent for an ETA."""
+        wait_budget = min(wait_s, self._remaining_thinking_s(started_at))
+        lead_waited = await self._sleep_ambient_lead_in(wait_budget) if include_lead_silence else 0.0
         if not self._can_continue_thinking(turn_id, started_at):
             return
-        await self._stream_filler_speech(ETA_CHECKIN_PHRASE)
+        ambient_window = max(0.0, wait_budget - lead_waited)
+        await self._stream_thinking_sound(ambient_window)
+        if not self._can_continue_thinking(turn_id, started_at):
+            return
         await self._request_bridge_eta(turn_id)
-        while self._can_continue_thinking(turn_id, started_at):
-            quiet_window = min(self._estimate_wait_s, self._remaining_thinking_s(started_at))
-            await self._stream_thinking_sound(quiet_window)
-
-    async def _run_staged_checkin_loop(self, turn_id: int, started_at: float) -> None:
-        """Run staged 4s/6s/7s ambient + check-in cadence, then ask the agent for an ETA."""
-        total_stages = len(self._checkin_schedule_s)
-        for index, stage_seconds in enumerate(self._checkin_schedule_s):
-            if not self._can_continue_thinking(turn_id, started_at):
-                return
-            remaining = self._remaining_thinking_s(started_at)
-            window = min(stage_seconds, remaining)
-            ambient_window = window
-            if index == 0 and self._ambient_delay_s > 0.0:
-                lead_silence = min(self._ambient_delay_s, window)
-                await asyncio.sleep(lead_silence)
-                if not self._can_continue_thinking(turn_id, started_at):
-                    return
-                ambient_window = max(0.0, window - lead_silence)
-            await self._stream_thinking_sound(ambient_window)
-            if not self._can_continue_thinking(turn_id, started_at):
-                return
-            is_final_stage = index == total_stages - 1
-            phrase = ETA_CHECKIN_PHRASE if is_final_stage else self._next_checkin_phrase()
-            await self._stream_filler_speech(phrase)
-            if is_final_stage:
-                await self._request_bridge_eta(turn_id)
-        while self._can_continue_thinking(turn_id, started_at):
-            quiet_window = min(self._estimate_wait_s, self._remaining_thinking_s(started_at))
-            await self._stream_thinking_sound(quiet_window)
+        await self._stream_ambient_until_done(turn_id, started_at)
 
     async def _run_thinking_loop(
         self,
@@ -947,7 +1036,7 @@ class VoiceSessionHub:
         ambient_only: bool = False,
         custom_wait_s: float | None = None,
     ) -> None:
-        """Coordinate ambient-only, custom-ETA, or staged check-in thinking feedback."""
+        """Coordinate ambient-only or silent ETA-request thinking feedback without canned speech."""
         started_at = time.monotonic()
         try:
             if ambient_only:
@@ -955,36 +1044,18 @@ class VoiceSessionHub:
             elif custom_wait_s is not None:
                 await self._run_eta_wait_loop(turn_id, started_at, custom_wait_s)
             else:
-                await self._run_staged_checkin_loop(turn_id, started_at)
+                await self._run_eta_wait_loop(
+                    turn_id,
+                    started_at,
+                    self._eta_request_delay_s,
+                    include_lead_silence=True,
+                )
         except asyncio.CancelledError:
             raise
         finally:
             if self._turn_seq == turn_id and self.is_connected and self._state == "thinking":
                 next_state = "muted" if self._muted else "listening"
                 await self._set_state(next_state)
-
-    async def _stream_filler_speech(self, phrase: str) -> None:
-        """Stream a concise ack or check-in while keeping thinking state and clean history."""
-        audio_seq = self._audio_seq
-        self._ai_speaking = True
-        try:
-            sample_rate, chunks = await self._tts.synthesize_pcm_stream(phrase)
-            pacer = AudioChunkPacer(sample_rate, prebuffer_seconds=self._tts_prebuffer_s)
-            if not await self._send_tts_header(sample_rate, audio_seq):
-                return
-            async with _close_async_iter(chunks):
-                async for chunk in chunks:
-                    if not await self._send_paced_buffer(chunk, pacer, audio_seq):
-                        return
-            await self._send_audio_json({"type": "tts_end"}, audio_seq)
-            await pacer.wait_for_drain()
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            LOGGER.warning("Filler TTS streaming failed: %s", exc)
-        finally:
-            if self._audio_seq == audio_seq:
-                self._ai_speaking = False
 
     async def _stream_thinking_sound(self, duration_seconds: float) -> None:
         """Stream subtle Hann-enveloped ambient pulses gently during wait intervals."""

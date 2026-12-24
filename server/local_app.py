@@ -128,11 +128,12 @@ def _build_pairing_uri(host: str, port: int, code: str, fingerprint: str) -> str
     return f"antispeak://pair?{params}"
 
 
-def _build_local_settings_response(session_hub: VoiceSessionHub) -> dict[str, object]:
-    """Combine GPU telemetry, Antigravity models, and voice auto-compaction settings."""
+async def _build_local_settings_response(session_hub: VoiceSessionHub) -> dict[str, object]:
+    """Combine GPU telemetry, Antigravity models, compaction, and usage readout."""
     payload: dict[str, object] = dict(session_hub.get_acceleration_state())
     payload["antigravity"] = session_hub.get_antigravity_settings()
     payload["compaction"] = session_hub.get_compaction_state()
+    payload["usage"] = await session_hub.refresh_usage_state()
     return payload
 
 
@@ -209,6 +210,7 @@ def create_local_app(
             "acceleration": session_hub.get_acceleration_state(),
             "antigravity": session_hub.get_antigravity_settings(),
             "compaction": session_hub.get_compaction_state(),
+            "usage": session_hub.get_usage_state(),
             "apk": get_apk_metadata(config.apk_path, config.apk_manifest_path),
         }
 
@@ -241,7 +243,7 @@ def create_local_app(
 
     @app.get("/api/v1/settings")
     async def get_settings() -> dict[str, object]:
-        return _build_local_settings_response(session_hub)
+        return await _build_local_settings_response(session_hub)
 
     @app.post("/api/v1/settings")
     async def update_settings(payload: RuntimeSettingsRequest) -> dict[str, object]:
@@ -262,7 +264,7 @@ def create_local_app(
                 target_ratio=payload.autoCompactTargetRatio,
                 recent_turns_to_keep=payload.autoCompactRecentTurns,
             )
-        return _build_local_settings_response(session_hub)
+        return await _build_local_settings_response(session_hub)
 
     @app.get("/api/v1/compaction")
     async def get_compaction() -> dict[str, object]:
@@ -280,7 +282,12 @@ def create_local_app(
             "turnsSummarized": snapshot.turns_summarized,
             "recentTurnsKept": snapshot.recent_turns_kept,
             "compaction": session_hub.get_compaction_state(),
+            "usage": await session_hub.refresh_usage_state(),
         }
+
+    @app.get("/api/v1/usage")
+    async def get_usage(refresh: bool = False) -> dict[str, object]:
+        return await session_hub.refresh_usage_state(force=refresh)
 
     @app.get("/api/v1/antigravity/settings")
     async def get_antigravity_settings() -> dict[str, object]:

@@ -13,6 +13,8 @@ import threading
 import time
 from typing import Any, Final
 
+from server.usage_tracker import estimate_tokens
+
 LOGGER: Final[logging.Logger] = logging.getLogger("antispeak.compactor")
 
 # Default auto-compaction settings and safe configuration bounds
@@ -860,6 +862,11 @@ class VoiceContextCompactor:
         self._turns: list[VoiceTurn] = []
         self._running_summary: str = ""
         self._turns_since_compaction: int = 0
+        self._total_session_turns: int = 0
+        self._total_user_turns: int = 0
+        self._total_assistant_turns: int = 0
+        self._total_raw_chars: int = 0
+        self._total_chars_saved: int = 0
         self._last_activity_at: float | None = None
         self._compaction_count: int = 0
         self._rollover_count: int = 0
@@ -907,6 +914,12 @@ class VoiceContextCompactor:
         with self._lock:
             self._turns.append(VoiceTurn(role=normalized_role, text=cleaned, ts=now))
             self._turns_since_compaction += 1
+            self._total_session_turns += 1
+            if normalized_role == "user":
+                self._total_user_turns += 1
+            else:
+                self._total_assistant_turns += 1
+            self._total_raw_chars += len(_format_role_label(normalized_role)) + 2 + len(cleaned)
             self._last_activity_at = now
 
     def reset_session(self) -> None:
@@ -915,6 +928,11 @@ class VoiceContextCompactor:
             self._turns.clear()
             self._running_summary = ""
             self._turns_since_compaction = 0
+            self._total_session_turns = 0
+            self._total_user_turns = 0
+            self._total_assistant_turns = 0
+            self._total_raw_chars = 0
+            self._total_chars_saved = 0
             self._pending_handoff = None
             self._last_activity_at = None
 
@@ -1025,6 +1043,7 @@ class VoiceContextCompactor:
             self._last_compression_ratio = snapshot.compression_ratio
             self._last_chars_before = snapshot.chars_before
             self._last_chars_after = snapshot.chars_after
+            self._total_chars_saved += max(0, snapshot.chars_before - snapshot.chars_after)
             self._pending_handoff = build_handoff_context(snapshot.summary, snapshot.recent_turns)
             LOGGER.info(
                 "Compacted voice context (%s): %d->%d chars (ratio=%.2f, summarized=%d, kept=%d)",
@@ -1073,6 +1092,37 @@ class VoiceContextCompactor:
         with self._lock:
             self._pending_handoff = None
 
+    def _context_fullness_percent_locked(self) -> int:
+        """Compute 0..100 progress toward the configured auto-compaction turn threshold."""
+        threshold = max(1, self._settings.turn_threshold)
+        ratio = self._turns_since_compaction / float(threshold)
+        return min(100, max(0, int(round(ratio * 100.0))))
+
+    def get_session_usage(self) -> dict[str, Any]:
+        """Return live voice session turn count, token estimates, and compaction savings."""
+        with self._lock:
+            active_chars = _measure_context_chars(self._running_summary, self._turns)
+            summary_chars = len(self._running_summary)
+            return {
+                "sessionTurns": self._total_session_turns,
+                "userTurns": self._total_user_turns,
+                "assistantTurns": self._total_assistant_turns,
+                "bufferedTurns": len(self._turns),
+                "turnsSinceCompaction": self._turns_since_compaction,
+                "turnThreshold": self._settings.turn_threshold,
+                "contextFullnessPercent": self._context_fullness_percent_locked(),
+                "activeContextChars": active_chars,
+                "activeContextTokensEst": estimate_tokens(active_chars),
+                "summaryChars": summary_chars,
+                "summaryTokensEst": estimate_tokens(summary_chars),
+                "sessionCharsTotal": self._total_raw_chars,
+                "sessionTokensEst": estimate_tokens(self._total_raw_chars),
+                "charsSavedByCompaction": self._total_chars_saved,
+                "tokensSavedByCompactionEst": estimate_tokens(self._total_chars_saved),
+                "compactionCount": self._compaction_count,
+                "rolloverCount": self._rollover_count,
+            }
+
     def get_state(
         self,
         activity_guard: ActivityGuardFn | None = None,
@@ -1083,6 +1133,7 @@ class VoiceContextCompactor:
         guard = activity_guard() if activity_guard is not None else ActivityGuardResult(False)
         with self._lock:
             cfg = self._settings
+            active_chars = _measure_context_chars(self._running_summary, self._turns)
             idle_seconds = (
                 round(max(0.0, current_ts - self._last_activity_at), 1)
                 if self._last_activity_at is not None
@@ -1112,8 +1163,14 @@ class VoiceContextCompactor:
                         "max": MAX_RECENT_TURNS_KEEP,
                     },
                 },
+                "sessionTurns": self._total_session_turns,
                 "bufferedTurns": len(self._turns),
                 "turnsSinceCompaction": self._turns_since_compaction,
+                "contextFullnessPercent": self._context_fullness_percent_locked(),
+                "activeContextChars": active_chars,
+                "activeContextTokensEst": estimate_tokens(active_chars),
+                "charsSavedTotal": self._total_chars_saved,
+                "tokensSavedEst": estimate_tokens(self._total_chars_saved),
                 "compactionCount": self._compaction_count,
                 "rolloverPending": self._pending_handoff is not None,
                 "rolloverCount": self._rollover_count,

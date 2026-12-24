@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.ServiceInfo
 import android.graphics.PixelFormat
 import android.os.Build
@@ -46,12 +47,16 @@ class VoiceOverlayService : Service() {
     private var ribbonView: AntiGravityRibbonView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private var actionMenu: OverlayActionMenu? = null
+    private var touchController: OverlayTouchController? = null
     private var socketClient: VoiceSocketClient? = null
     private var activeConfig: PairedConfig? = null
+    private var pttPrefListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
 
     @Volatile
     private var currentState: VoiceState = VoiceState.CONNECTING
     private var muted = false
+    private var pushToTalkEnabled = false
+    private var pttActive = false
     private var shuttingDown = false
     private var lastNotifiedApkHash: String? = null
 
@@ -68,6 +73,7 @@ class VoiceOverlayService : Service() {
     override fun onCreate() {
         super.onCreate()
         tokenStore = KeystoreTokenStore(this)
+        pushToTalkEnabled = tokenStore.isPushToTalkEnabled()
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         audioEngine = VoiceAudioEngine(
             context = this,
@@ -81,6 +87,10 @@ class VoiceOverlayService : Service() {
                 mainHandler.post { ribbonView?.setAudioLevel(level) }
             },
         )
+        pttPrefListener = tokenStore.registerPushToTalkListener { enabled ->
+            mainHandler.post { applyPushToTalkMode(enabled) }
+        }
+        syncMicGate()
         startForegroundNotification()
     }
 
@@ -95,13 +105,22 @@ class VoiceOverlayService : Service() {
             return START_NOT_STICKY
         }
         activeConfig = config
+        applyPushToTalkMode(tokenStore.isPushToTalkEnabled())
         if (ribbonView == null) attachOverlay()
         if (socketClient == null) {
             audioEngine.start()
+            syncMicGate()
             socketClient = VoiceSocketClient(
                 config = config,
-                onConnected = { updateVoiceState(VoiceState.LISTENING) },
-                onDisconnected = { updateVoiceState(VoiceState.CONNECTING) },
+                onConnected = {
+                    syncInputModeToServer()
+                    if (muted) socketClient?.sendControl(ProtocolMessage.encodeMute(true))
+                    updateVoiceState(if (muted) VoiceState.MUTED else VoiceState.LISTENING)
+                },
+                onDisconnected = {
+                    resetPttCaptureLocal()
+                    updateVoiceState(VoiceState.CONNECTING)
+                },
                 onEvent = ::handleServerEvent,
                 onAudioChunk = { pcm -> audioEngine.playChunk(pcm) },
             ).also { it.connect() }
@@ -179,28 +198,37 @@ class VoiceOverlayService : Service() {
 
         val view = AntiGravityRibbonView(this)
         view.setVoiceState(currentState)
+        view.setPushToTalkStandby(pushToTalkEnabled && !pttActive && !muted)
         actionMenu = OverlayActionMenu(
             context = this,
             windowManager = windowManager,
             onToggleMute = { setMuted(!muted) },
+            onTogglePushToTalk = { tokenStore.savePushToTalkEnabled(!pushToTalkEnabled) },
             onOpenSettings = ::openAppSettings,
             onClose = ::shutdownGracefully,
         )
-        view.setOnTouchListener(
-            OverlayTouchController(
-                view = view,
-                onDrag = { dx, dy ->
-                    actionMenu?.dismiss()
-                    moveOverlayBy(dx, dy)
-                },
-                onDragFinished = {
-                    layoutParams?.let { tokenStore.saveOverlayPosition(it.x, it.y) }
-                },
-                onTap = ::handleRibbonTap,
-                onLongPressProgress = { progress -> view.setCloseProgress(progress) },
-                onLongPress = ::toggleActionMenu,
-            ),
+        val controller = OverlayTouchController(
+            view = view,
+            onDrag = { dx, dy ->
+                actionMenu?.dismiss()
+                moveOverlayBy(dx, dy)
+            },
+            onDragFinished = {
+                layoutParams?.let { tokenStore.saveOverlayPosition(it.x, it.y) }
+            },
+            onTap = ::handleRibbonTap,
+            onLongPressProgress = { progress -> view.setCloseProgress(progress) },
+            onLongPress = ::toggleActionMenu,
+            isPushToTalkMode = { pushToTalkEnabled },
+            isMenuShowing = { actionMenu?.isShowing() == true },
+            isAiSpeaking = { currentState == VoiceState.AI_SPEAKING },
+            onPttStart = ::startPttCapture,
+            onPttEnd = ::finishPttCapture,
+            onPttCancel = ::cancelPttCapture,
+            onDismissMenu = { actionMenu?.dismiss() },
         )
+        touchController = controller
+        view.setOnTouchListener(controller)
 
         layoutParams = params
         ribbonView = view
@@ -223,14 +251,71 @@ class VoiceOverlayService : Service() {
         if (menu.isShowing()) {
             menu.dismiss()
         } else {
-            menu.show(params, muted)
+            menu.show(params, muted, pushToTalkEnabled)
+        }
+    }
+
+    private fun syncMicGate() {
+        audioEngine.setMuted(muted || (pushToTalkEnabled && !pttActive))
+        mainHandler.post { ribbonView?.setPushToTalkStandby(pushToTalkEnabled && !pttActive && !muted) }
+    }
+
+    private fun syncInputModeToServer() {
+        socketClient?.sendControl(ProtocolMessage.encodeInputMode(pushToTalkEnabled))
+    }
+
+    private fun resetPttCaptureLocal() {
+        pttActive = false
+        mainHandler.post { touchController?.resetPttState() }
+        syncMicGate()
+    }
+
+    private fun applyPushToTalkMode(enabled: Boolean) {
+        if (pushToTalkEnabled == enabled) {
+            syncMicGate()
+            return
+        }
+        pushToTalkEnabled = enabled
+        resetPttCaptureLocal()
+        syncInputModeToServer()
+        if (!muted && currentState != VoiceState.AI_SPEAKING && currentState != VoiceState.THINKING) {
+            updateVoiceState(VoiceState.LISTENING)
         }
     }
 
     private fun setMuted(nextMuted: Boolean) {
         muted = nextMuted
-        audioEngine.setMuted(muted)
+        resetPttCaptureLocal()
         socketClient?.sendControl(ProtocolMessage.encodeMute(muted))
+        updateVoiceState(if (muted) VoiceState.MUTED else VoiceState.LISTENING)
+    }
+
+    private fun startPttCapture() {
+        if (muted) {
+            muted = false
+            socketClient?.sendControl(ProtocolMessage.encodeMute(false))
+        }
+        if (currentState == VoiceState.AI_SPEAKING) {
+            audioEngine.flushPlayback(dropUntilNextStart = true)
+        }
+        pttActive = true
+        syncMicGate()
+        socketClient?.sendControl(ProtocolMessage.encodePttStart())
+        updateVoiceState(VoiceState.USER_SPEAKING)
+    }
+
+    private fun finishPttCapture() {
+        if (!pttActive) return
+        pttActive = false
+        syncMicGate()
+        socketClient?.sendControl(ProtocolMessage.encodePttEnd())
+    }
+
+    private fun cancelPttCapture() {
+        if (!pttActive) return
+        pttActive = false
+        syncMicGate()
+        socketClient?.sendControl(ProtocolMessage.encodePttCancel())
         updateVoiceState(if (muted) VoiceState.MUTED else VoiceState.LISTENING)
     }
 
@@ -251,9 +336,15 @@ class VoiceOverlayService : Service() {
 
     private fun handleServerEvent(event: ServerEvent) {
         when (event) {
-            is ServerEvent.StateChanged -> updateVoiceState(event.state)
+            is ServerEvent.StateChanged -> {
+                if (event.state != VoiceState.USER_SPEAKING && pttActive) {
+                    resetPttCaptureLocal()
+                }
+                updateVoiceState(event.state)
+            }
             is ServerEvent.SessionReady -> {
                 audioEngine.preparePlayback(event.ttsSampleRate)
+                syncInputModeToServer()
                 event.latestApk?.let(::handleApkUpdateAvailable)
             }
             is ServerEvent.TtsStart -> audioEngine.preparePlayback(event.sampleRate)
@@ -346,6 +437,8 @@ class VoiceOverlayService : Service() {
     }
 
     override fun onDestroy() {
+        pttPrefListener?.let { tokenStore.unregisterListener(it) }
+        pttPrefListener = null
         serviceScope.cancel()
         actionMenu?.dismiss()
         socketClient?.close()
