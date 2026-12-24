@@ -4,6 +4,11 @@ AntiSpeak is a local-first voice bridge for [Google Antigravity](https://antigra
 
 It combines an on-device/LAN Android floating overlay app, a Python voice bridge server with local STT/TTS, and an Antigravity plugin so you can step away from your desk, brainstorm, interrupt mid-sentence, and delegate coding work by voice.
 
+## Download
+
+- **Android APK (Beta v1.4.0):** [Download AntiSpeak.apk](https://github.com/yololetscode/AntiSpeak/releases/download/v1.4.0/AntiSpeak.apk)
+- **All Releases:** [GitHub Releases](https://github.com/yololetscode/AntiSpeak/releases/tag/v1.4.0)
+
 ## Key Features
 
 - **Natural Voice Loop & Barge-In**: Always-listening mode with voice activity detection (VAD) and immediate playback cancellation when you start speaking.
