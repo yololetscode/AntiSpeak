@@ -18,32 +18,49 @@ import androidx.core.app.NotificationCompat
 import com.antispeak.app.MainActivity
 import com.antispeak.app.R
 import com.antispeak.app.audio.VoiceAudioEngine
+import com.antispeak.app.model.ApkUpdateInfo
 import com.antispeak.app.model.ProtocolMessage
 import com.antispeak.app.model.ServerEvent
 import com.antispeak.app.model.VoiceState
+import com.antispeak.app.network.ApkUpdateClient
 import com.antispeak.app.network.VoiceSocketClient
 import com.antispeak.app.security.KeystoreTokenStore
+import com.antispeak.app.security.PairedConfig
 import com.antispeak.app.ui.AntiGravityRibbonView
+import com.antispeak.app.ui.OverlayActionMenu
 import com.antispeak.app.ui.OverlayTouchController
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import java.io.File
 
 /** Foreground service hosting the floating AntiGravity ribbon overlay and full-duplex voice link. */
 class VoiceOverlayService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var tokenStore: KeystoreTokenStore
     private lateinit var windowManager: WindowManager
     private lateinit var audioEngine: VoiceAudioEngine
     private var ribbonView: AntiGravityRibbonView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
+    private var actionMenu: OverlayActionMenu? = null
     private var socketClient: VoiceSocketClient? = null
+    private var activeConfig: PairedConfig? = null
 
+    @Volatile
     private var currentState: VoiceState = VoiceState.CONNECTING
     private var muted = false
     private var shuttingDown = false
+    private var lastNotifiedApkHash: String? = null
 
     companion object {
         const val ACTION_STOP = "com.antispeak.app.action.STOP"
         private const val CHANNEL_ID = "antispeak_overlay"
+        private const val UPDATE_CHANNEL_ID = "antispeak_updates"
         private const val NOTIFICATION_ID = 4101
+        private const val UPDATE_NOTIFICATION_ID = 4102
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -77,6 +94,7 @@ class VoiceOverlayService : Service() {
             shutdownGracefully()
             return START_NOT_STICKY
         }
+        activeConfig = config
         if (ribbonView == null) attachOverlay()
         if (socketClient == null) {
             audioEngine.start()
@@ -161,16 +179,26 @@ class VoiceOverlayService : Service() {
 
         val view = AntiGravityRibbonView(this)
         view.setVoiceState(currentState)
+        actionMenu = OverlayActionMenu(
+            context = this,
+            windowManager = windowManager,
+            onToggleMute = { setMuted(!muted) },
+            onOpenSettings = ::openAppSettings,
+            onClose = ::shutdownGracefully,
+        )
         view.setOnTouchListener(
             OverlayTouchController(
                 view = view,
-                onDrag = { dx, dy -> moveOverlayBy(dx, dy) },
+                onDrag = { dx, dy ->
+                    actionMenu?.dismiss()
+                    moveOverlayBy(dx, dy)
+                },
                 onDragFinished = {
                     layoutParams?.let { tokenStore.saveOverlayPosition(it.x, it.y) }
                 },
                 onTap = ::handleRibbonTap,
                 onLongPressProgress = { progress -> view.setCloseProgress(progress) },
-                onLongPressClose = ::shutdownGracefully,
+                onLongPress = ::toggleActionMenu,
             ),
         )
 
@@ -189,28 +217,101 @@ class VoiceOverlayService : Service() {
         runCatching { windowManager.updateViewLayout(view, params) }
     }
 
-    private fun handleRibbonTap() {
-        if (currentState == VoiceState.AI_SPEAKING) {
-            audioEngine.flushPlayback()
-            socketClient?.sendControl(ProtocolMessage.encodeBargeIn())
-            updateVoiceState(VoiceState.LISTENING)
-            return
+    private fun toggleActionMenu() {
+        val menu = actionMenu ?: return
+        val params = layoutParams ?: return
+        if (menu.isShowing()) {
+            menu.dismiss()
+        } else {
+            menu.show(params, muted)
         }
-        muted = !muted
+    }
+
+    private fun setMuted(nextMuted: Boolean) {
+        muted = nextMuted
         audioEngine.setMuted(muted)
         socketClient?.sendControl(ProtocolMessage.encodeMute(muted))
         updateVoiceState(if (muted) VoiceState.MUTED else VoiceState.LISTENING)
     }
 
+    private fun handleRibbonTap() {
+        if (actionMenu?.isShowing() == true) {
+            actionMenu?.dismiss()
+            return
+        }
+        if (currentState == VoiceState.AI_SPEAKING) {
+            // Drop any in-flight PCM chunks immediately until the next server tts_start.
+            audioEngine.flushPlayback(dropUntilNextStart = true)
+            socketClient?.sendControl(ProtocolMessage.encodeBargeIn())
+            updateVoiceState(VoiceState.LISTENING)
+            return
+        }
+        setMuted(!muted)
+    }
+
     private fun handleServerEvent(event: ServerEvent) {
         when (event) {
             is ServerEvent.StateChanged -> updateVoiceState(event.state)
-            is ServerEvent.SessionReady -> audioEngine.preparePlayback(event.ttsSampleRate)
+            is ServerEvent.SessionReady -> {
+                audioEngine.preparePlayback(event.ttsSampleRate)
+                event.latestApk?.let(::handleApkUpdateAvailable)
+            }
             is ServerEvent.TtsStart -> audioEngine.preparePlayback(event.sampleRate)
-            ServerEvent.TtsCancel -> audioEngine.flushPlayback()
+            is ServerEvent.ApkUpdate -> handleApkUpdateAvailable(event.info)
+            ServerEvent.TtsCancel -> audioEngine.flushPlayback(dropUntilNextStart = true)
             ServerEvent.TtsEnd -> mainHandler.post { ribbonView?.setAudioLevel(0f) }
             is ServerEvent.ErrorNotice, ServerEvent.Ignored -> Unit
         }
+    }
+
+    private fun handleApkUpdateAvailable(info: ApkUpdateInfo) {
+        val config = activeConfig ?: return
+        if (info.versionCode <= ApkUpdateClient.currentVersionCode(this)) return
+        if (info.sha256 == lastNotifiedApkHash) return
+        lastNotifiedApkHash = info.sha256
+        serviceScope.launch {
+            val downloaded = ApkUpdateClient.downloadAndVerify(this@VoiceOverlayService, config, info.sha256)
+            downloaded.onSuccess { apkFile ->
+                postUpdateNotification(info, apkFile)
+            }.onFailure {
+                // Allow a later push or reconnect to retry if download failed.
+                lastNotifiedApkHash = null
+            }
+        }
+    }
+
+    private fun postUpdateNotification(info: ApkUpdateInfo, apkFile: File) {
+        val manager = getSystemService(NotificationManager::class.java)
+        val channel = NotificationChannel(
+            UPDATE_CHANNEL_ID,
+            getString(R.string.update_notif_channel_name),
+            NotificationManager.IMPORTANCE_HIGH,
+        )
+        manager.createNotificationChannel(channel)
+
+        val tapIntent = if (ApkUpdateClient.hasInstallPermission(this)) {
+            ApkUpdateClient.buildInstallIntent(this, apkFile)
+        } else {
+            Intent(this, MainActivity::class.java)
+                .putExtra(MainActivity.EXTRA_OPEN_SETTINGS, true)
+                .putExtra(MainActivity.EXTRA_INSTALL_APK_PATH, apkFile.absolutePath)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+        val pending = PendingIntent.getActivity(
+            this,
+            UPDATE_NOTIFICATION_ID,
+            tapIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val notification = NotificationCompat.Builder(this, UPDATE_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_launcher_ribbon)
+            .setContentTitle(getString(R.string.update_notif_title, info.versionName))
+            .setContentText(getString(R.string.update_notif_text))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(pending)
+            .build()
+        manager.notify(UPDATE_NOTIFICATION_ID, notification)
     }
 
     private fun updateVoiceState(next: VoiceState) {
@@ -218,9 +319,17 @@ class VoiceOverlayService : Service() {
         mainHandler.post { ribbonView?.setVoiceState(next) }
     }
 
+    private fun openAppSettings() {
+        val intent = Intent(this, MainActivity::class.java)
+            .putExtra(MainActivity.EXTRA_OPEN_SETTINGS, true)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        startActivity(intent)
+    }
+
     private fun shutdownGracefully() {
         if (shuttingDown) return
         shuttingDown = true
+        actionMenu?.dismiss()
         updateVoiceState(VoiceState.CLOSING)
         socketClient?.close()
         socketClient = null
@@ -237,6 +346,8 @@ class VoiceOverlayService : Service() {
     }
 
     override fun onDestroy() {
+        serviceScope.cancel()
+        actionMenu?.dismiss()
         socketClient?.close()
         audioEngine.stop()
         ribbonView?.let { runCatching { windowManager.removeView(it) } }

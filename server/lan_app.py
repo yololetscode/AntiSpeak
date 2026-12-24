@@ -7,10 +7,21 @@ import logging
 from typing import Final
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
+from server.apk_updater import get_apk_metadata
 from server.config import APP_NAME, APP_VERSION, ServerConfig
+from server.context_compactor import (
+    MAX_COMPACT_IDLE_MINUTES,
+    MAX_COMPACT_TARGET_RATIO,
+    MAX_COMPACT_TURN_THRESHOLD,
+    MAX_RECENT_TURNS_KEEP,
+    MIN_COMPACT_IDLE_MINUTES,
+    MIN_COMPACT_TARGET_RATIO,
+    MIN_COMPACT_TURN_THRESHOLD,
+    MIN_RECENT_TURNS_KEEP,
+)
 from server.security import SecurityManager, is_allowed_lan_ip
 from server.voice_session import VoiceSessionHub
 
@@ -27,7 +38,46 @@ class PairRequest(BaseModel):
 class LanSettingsRequest(BaseModel):
     """Authenticated runtime settings update from the paired Android client."""
 
-    gpuAcceleration: bool
+    gpuAcceleration: bool | None = None
+    talkModel: str | None = Field(default=None, max_length=64)
+    talkEffort: str | None = Field(default=None, max_length=16)
+    codingModel: str | None = Field(default=None, max_length=64)
+    codingEffort: str | None = Field(default=None, max_length=16)
+    autoCompactEnabled: bool | None = None
+    autoCompactTurnThreshold: int | None = Field(
+        default=None, ge=MIN_COMPACT_TURN_THRESHOLD, le=MAX_COMPACT_TURN_THRESHOLD
+    )
+    autoCompactIdleMinutes: float | None = Field(
+        default=None, ge=MIN_COMPACT_IDLE_MINUTES, le=MAX_COMPACT_IDLE_MINUTES
+    )
+    autoCompactTargetRatio: float | None = Field(
+        default=None, ge=MIN_COMPACT_TARGET_RATIO, le=MAX_COMPACT_TARGET_RATIO
+    )
+    autoCompactRecentTurns: int | None = Field(
+        default=None, ge=MIN_RECENT_TURNS_KEEP, le=MAX_RECENT_TURNS_KEEP
+    )
+
+
+def _build_lan_settings_response(session_hub: VoiceSessionHub) -> dict[str, object]:
+    """Combine GPU telemetry, Antigravity models, and voice compaction settings."""
+    payload: dict[str, object] = dict(session_hub.get_acceleration_state())
+    payload["antigravity"] = session_hub.get_antigravity_settings()
+    payload["compaction"] = session_hub.get_compaction_state()
+    return payload
+
+
+def _has_compaction_update(payload: LanSettingsRequest) -> bool:
+    """Return True when the settings update touches any voice auto-compaction field."""
+    return any(
+        val is not None
+        for val in (
+            payload.autoCompactEnabled,
+            payload.autoCompactTurnThreshold,
+            payload.autoCompactIdleMinutes,
+            payload.autoCompactTargetRatio,
+            payload.autoCompactRecentTurns,
+        )
+    )
 
 
 def _extract_bearer(header_value: str | None) -> str | None:
@@ -95,15 +145,63 @@ def create_lan_app(
         token = _extract_bearer(request.headers.get("authorization"))
         if security.verify_bearer_token(token) is None:
             return JSONResponse(status_code=401, content={"error": "unauthorized"})
-        return JSONResponse(status_code=200, content=session_hub.get_acceleration_state())
+        return JSONResponse(status_code=200, content=_build_lan_settings_response(session_hub))
 
     @app.post("/api/v1/settings")
     async def update_lan_settings(payload: LanSettingsRequest, request: Request) -> JSONResponse:
         token = _extract_bearer(request.headers.get("authorization"))
         if security.verify_bearer_token(token) is None:
             return JSONResponse(status_code=401, content={"error": "unauthorized"})
-        updated = await session_hub.set_gpu_enabled(payload.gpuAcceleration)
-        return JSONResponse(status_code=200, content=updated)
+        if payload.gpuAcceleration is not None:
+            await session_hub.set_gpu_enabled(payload.gpuAcceleration)
+        has_model_update = any(
+            val is not None
+            for val in (
+                payload.talkModel,
+                payload.talkEffort,
+                payload.codingModel,
+                payload.codingEffort,
+            )
+        )
+        if has_model_update:
+            await session_hub.update_antigravity_settings(
+                talk_model=payload.talkModel,
+                talk_effort=payload.talkEffort,
+                coding_model=payload.codingModel,
+                coding_effort=payload.codingEffort,
+            )
+        if _has_compaction_update(payload):
+            await session_hub.update_compaction_settings(
+                enabled=payload.autoCompactEnabled,
+                turn_threshold=payload.autoCompactTurnThreshold,
+                idle_minutes=payload.autoCompactIdleMinutes,
+                target_ratio=payload.autoCompactTargetRatio,
+                recent_turns_to_keep=payload.autoCompactRecentTurns,
+            )
+        return JSONResponse(status_code=200, content=_build_lan_settings_response(session_hub))
+
+    @app.get("/api/v1/apk/info")
+    async def get_lan_apk_info(request: Request) -> JSONResponse:
+        token = _extract_bearer(request.headers.get("authorization"))
+        if security.verify_bearer_token(token) is None:
+            return JSONResponse(status_code=401, content={"error": "unauthorized"})
+        meta = get_apk_metadata(config.apk_path, config.apk_manifest_path)
+        return JSONResponse(status_code=200, content=meta)
+
+    @app.get("/api/v1/apk/download")
+    async def download_lan_apk(request: Request):
+        token = _extract_bearer(request.headers.get("authorization"))
+        if security.verify_bearer_token(token) is None:
+            return JSONResponse(status_code=401, content={"error": "unauthorized"})
+        meta = get_apk_metadata(config.apk_path, config.apk_manifest_path)
+        if not meta.get("available"):
+            return JSONResponse(status_code=404, content={"error": "apk_not_available"})
+        return FileResponse(
+            config.apk_path,
+            media_type="application/vnd.android.package-archive",
+            filename="AntiSpeak.apk",
+            headers={"X-Apk-Sha256": str(meta["sha256"])},
+        )
 
     @app.websocket("/api/v1/ws")
     async def voice_ws(ws: WebSocket) -> None:

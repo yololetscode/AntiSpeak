@@ -36,7 +36,15 @@ TOOLS: Final[list[dict[str, Any]]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "text": {"type": "string", "description": "Plain text to speak aloud"}
+                "text": {"type": "string", "description": "Plain text to speak aloud"},
+                "keep_thinking": {
+                    "type": "boolean",
+                    "description": "Resume background thinking sound after speaking an in-progress estimate.",
+                },
+                "checkin_after_seconds": {
+                    "type": "number",
+                    "description": "Optional delay in seconds before the next check-in when keep_thinking is true.",
+                },
             },
             "required": ["text"],
         },
@@ -82,7 +90,12 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         return _http_post_internal("/internal/attach", {"conversationId": conv_id})
     if name == "antispeak_speak":
         text = str(args.get("text") or "").strip()
-        return _http_post_internal("/internal/speak", {"text": text})
+        keep_thinking = bool(args.get("keep_thinking", False))
+        payload: dict[str, Any] = {"text": text, "keepThinking": keep_thinking}
+        checkin_after = args.get("checkin_after_seconds")
+        if checkin_after is not None:
+            payload["checkinAfterSeconds"] = float(checkin_after)
+        return _http_post_internal("/internal/speak", payload)
     raise ValueError(f"Unknown tool: {name}")
 
 

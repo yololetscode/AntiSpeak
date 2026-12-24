@@ -32,6 +32,7 @@ LOGGER: Final[logging.Logger] = logging.getLogger("antispeak.tts")
 DEFAULT_EDGE_VOICE: Final[str] = "en-US-AriaNeural"
 KOKORO_SAMPLE_RATE: Final[int] = 24000
 MAX_CACHED_VOICES: Final[int] = 2
+CANCEL_WORKER_WAIT_SECONDS: Final[float] = 0.05
 SENTENCE_SPLIT_RE: Final[re.Pattern[str]] = re.compile(r"(?<=[.!?])\s+")
 DEFAULT_PREVIEW_TEXT: Final[str] = (
     "Hello! This is a preview of my current AntiSpeak voice style."
@@ -464,6 +465,13 @@ async def _iter_chunks(data: bytes, chunk_size: int) -> AsyncIterator[bytes]:
         await asyncio.sleep(0)
 
 
+def _consume_worker_result(task: asyncio.Task[None]) -> None:
+    """Suppress unhandled-exception warnings if a cancelled TTS thread finishes later."""
+    if task.cancelled():
+        return
+    task.exception()
+
+
 async def _iter_queue_chunks(
     queue: asyncio.Queue[bytes | None],
     worker: asyncio.Task[None],
@@ -479,6 +487,14 @@ async def _iter_queue_chunks(
         await worker
     finally:
         cancel_event.set()
-        if not worker.done():
-            worker.cancel()
-        await asyncio.gather(worker, return_exceptions=True)
+        if worker.done():
+            await asyncio.gather(worker, return_exceptions=True)
+        else:
+            # Avoid blocking barge-in while an ONNX worker thread finishes one sentence.
+            worker.add_done_callback(_consume_worker_result)
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(worker), timeout=CANCEL_WORKER_WAIT_SECONDS
+                )
+            except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
+                pass

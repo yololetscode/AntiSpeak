@@ -38,10 +38,13 @@ class VoiceAudioEngine(
     private var aec: AcousticEchoCanceler? = null
     private var ns: NoiseSuppressor? = null
     private var agc: AutomaticGainControl? = null
+    private data class PlaybackChunk(val generation: Long, val pcm: ByteArray)
+
     private val trackLock = Any()
     private var track: AudioTrack? = null
     private var trackSampleRate: Int = 0
-    private val playbackQueue = LinkedBlockingQueue<ByteArray>(MAX_PLAYBACK_CHUNKS)
+    private val playbackGate = PlaybackGate()
+    private val playbackQueue = LinkedBlockingQueue<PlaybackChunk>(MAX_PLAYBACK_CHUNKS)
 
     @Volatile
     private var running = false
@@ -53,6 +56,8 @@ class VoiceAudioEngine(
         const val INPUT_SAMPLE_RATE = 16000
         const val FRAME_BYTES = 640 // 20 ms of 16 kHz mono PCM16.
         const val DEFAULT_OUTPUT_RATE = 22050
+        private const val MIN_OUTPUT_RATE = 8000
+        private const val MAX_OUTPUT_RATE = 48000
         private const val MAX_PLAYBACK_CHUNKS = 64
         private const val POLL_TIMEOUT_MS = 120L
     }
@@ -210,13 +215,21 @@ class VoiceAudioEngine(
         }
     }
 
-    private fun writePlaybackChunk(pcm: ByteArray) {
+    private fun writePlaybackChunk(chunk: PlaybackChunk) {
+        if (!playbackGate.isCurrent(chunk.generation)) return
         val activeTrack = synchronized(trackLock) {
+            if (!playbackGate.isCurrent(chunk.generation)) return@synchronized null
             if (track == null) preparePlaybackLocked(DEFAULT_OUTPUT_RATE)
-            track
+            track?.also { current ->
+                if (current.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                    runCatching { current.play() }
+                }
+            }
         } ?: return
-        runCatching { activeTrack.write(pcm, 0, pcm.size) }
-        onSpeakerLevel(computeNormalizedRms(pcm))
+        runCatching { activeTrack.write(chunk.pcm, 0, chunk.pcm.size) }
+        if (playbackGate.isCurrent(chunk.generation)) {
+            onSpeakerLevel(computeNormalizedRms(chunk.pcm))
+        }
     }
 
     /** Prepare or reconfigure the AudioTrack for incoming TTS PCM playback. */
@@ -224,11 +237,19 @@ class VoiceAudioEngine(
         synchronized(trackLock) {
             preparePlaybackLocked(sampleRate)
         }
+        playbackGate.onStreamStart()
     }
 
     private fun preparePlaybackLocked(sampleRate: Int) {
-        val targetRate = sampleRate.coerceIn(8000, 48000)
-        if (track != null && trackSampleRate == targetRate) return
+        val targetRate = sampleRate.coerceIn(MIN_OUTPUT_RATE, MAX_OUTPUT_RATE)
+        val existing = track
+        if (existing != null && trackSampleRate == targetRate) {
+            // Drop any residual buffered PCM left in a paused track before the new stream starts.
+            if (existing.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                runCatching { existing.flush() }
+            }
+            return
+        }
         releaseTrackLocked()
         val minBuf = AudioTrack.getMinBufferSize(
             targetRate,
@@ -259,21 +280,23 @@ class VoiceAudioEngine(
     /** Enqueue a PCM16 TTS chunk without blocking the WebSocket reader thread. */
     fun playChunk(pcm: ByteArray) {
         if (!running || pcm.isEmpty()) return
-        if (!playbackQueue.offer(pcm)) {
+        val generation = playbackGate.acquireChunkGeneration() ?: return
+        val chunk = PlaybackChunk(generation, pcm)
+        if (!playbackQueue.offer(chunk)) {
             playbackQueue.poll()
-            playbackQueue.offer(pcm)
+            playbackQueue.offer(chunk)
         }
     }
 
-    /** Immediately clear queued TTS audio and flush AudioTrack for barge-in. */
-    fun flushPlayback() {
+    /** Immediately clear queued TTS audio and pause/flush AudioTrack for barge-in. */
+    fun flushPlayback(dropUntilNextStart: Boolean = false) {
+        playbackGate.invalidate(dropUntilNextStart)
         playbackQueue.clear()
         synchronized(trackLock) {
             track?.let {
                 runCatching {
                     it.pause()
                     it.flush()
-                    it.play()
                 }
             }
         }
@@ -294,6 +317,7 @@ class VoiceAudioEngine(
     /** Stop capture and playback threads, release resources, and restore audio routing. */
     fun stop() {
         running = false
+        playbackGate.invalidate(dropUntilNextStart = true)
         playbackQueue.clear()
         playbackThread?.interrupt()
         playbackThread?.join(300)

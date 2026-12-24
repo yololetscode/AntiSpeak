@@ -37,12 +37,35 @@ CERT_VALIDITY_DAYS: Final[int] = 365
 HOOK_TOKEN_HEADER: Final[str] = "X-AntiSpeak-Hook-Token"
 
 # Voice activity detection defaults
-VAD_BASE_ENERGY_THRESHOLD: Final[float] = 0.018
-VAD_BARGE_IN_MULTIPLIER: Final[float] = 2.1
+VAD_HIGHPASS_CUTOFF_HZ: Final[float] = 120.0
+VAD_BASE_ENERGY_THRESHOLD: Final[float] = 0.024
+VAD_NOISE_FLOOR_MULTIPLIER: Final[float] = 2.8
+VAD_GATE_CLOSE_RATIO: Final[float] = 0.65
+VAD_BARGE_IN_MULTIPLIER: Final[float] = 1.75
+VAD_MAX_BARGE_IN_THRESHOLD: Final[float] = 0.085
+VAD_START_CONFIRM_MS: Final[int] = 100
+VAD_BARGE_IN_CONFIRM_MS: Final[int] = 120
+VAD_ONSET_MAX_DIP_MS: Final[int] = 60
 VAD_MIN_SPEECH_MS: Final[int] = 220
-VAD_END_SILENCE_MS: Final[int] = 450
+VAD_END_SILENCE_MS: Final[int] = 1400
 VAD_MAX_UTTERANCE_MS: Final[int] = 30000
 VAD_PRE_ROLL_FRAMES: Final[int] = 10
+
+# Conversational thinking feedback and playback pacing defaults
+THINKING_AMBIENT_DELAY_SECONDS: Final[float] = 1.0
+THINKING_CHECKIN_SCHEDULE_SECONDS: Final[tuple[float, ...]] = (4.0, 6.0, 7.0)
+THINKING_ESTIMATE_WAIT_SECONDS: Final[float] = 25.0
+THINKING_MIN_ETA_SECONDS: Final[float] = 5.0
+THINKING_MAX_ETA_SECONDS: Final[float] = 120.0
+THINKING_ACK_DELAY_SECONDS: Final[float] = 2.5
+THINKING_CHECKIN_INTERVAL_SECONDS: Final[float] = 6.5
+THINKING_BACKOFF_INTERVAL_SECONDS: Final[float] = 10.0
+THINKING_INITIAL_CHECKINS: Final[int] = 2
+THINKING_MAX_DURATION_SECONDS: Final[float] = 180.0
+TTS_PREBUFFER_SECONDS: Final[float] = 1.5
+THINKING_PREBUFFER_SECONDS: Final[float] = 0.25
+TURN_CONTINUATION_GRACE_SECONDS: Final[float] = 2.2
+TURN_MAX_MERGED_PARTS: Final[int] = 3
 
 # Project paths
 PROJECT_ROOT: Final[Path] = Path(__file__).resolve().parent.parent
@@ -53,12 +76,24 @@ DEFAULT_PIPER_MODEL: Final[Path] = (
 DEFAULT_PIPER_MODELS_DIR: Final[Path] = DEFAULT_PIPER_MODEL.parent
 DEFAULT_KOKORO_MODELS_DIR: Final[Path] = PROJECT_ROOT / "server" / "models" / "kokoro"
 DEFAULT_WEB_DIR: Final[Path] = PROJECT_ROOT / "server" / "web"
+DEFAULT_APK_PATH: Final[Path] = PROJECT_ROOT / "dist" / "AntiSpeak.apk"
+DEFAULT_APK_MANIFEST_PATH: Final[Path] = PROJECT_ROOT / "dist" / "apk_manifest.json"
 ANTIGRAVITY_BRAIN_DIR: Final[Path] = Path.home() / ".gemini" / "antigravity" / "brain"
 
 # Spoken prompt prefix instructing concise conversational replies
 VOICE_SYSTEM_HINT: Final[str] = (
     "[Voice session via AntiSpeak — reply concisely in natural spoken prose without "
-    "heavy markdown or long code dumps unless asked.]"
+    "heavy markdown or long code dumps unless asked. For longer tasks, you can call "
+    "antispeak_speak with keep_thinking=true and checkin_after_seconds to give a "
+    "natural time-estimate check-in.]"
+)
+
+# Prompt sent when a running task exceeds the staged 4s/6s/7s check-in schedule
+ETA_REQUEST_PROMPT: Final[str] = (
+    "[AntiSpeak ETA check: the user is waiting on your current task. Estimate briefly "
+    "how many seconds remain, call antispeak_speak with keep_thinking=true and "
+    "checkin_after_seconds=<seconds> to tell them when you'll check back in, then "
+    "continue your work.]"
 )
 
 
@@ -135,6 +170,16 @@ class ServerConfig:
     def kokoro_models_dir(self) -> Path:
         """Directory containing installed Kokoro-82M ONNX voice model files."""
         return DEFAULT_KOKORO_MODELS_DIR
+
+    @property
+    def apk_path(self) -> Path:
+        """Path to the built sideloadable AntiSpeak Android APK."""
+        return DEFAULT_APK_PATH
+
+    @property
+    def apk_manifest_path(self) -> Path:
+        """Path to the JSON manifest describing the built AntiSpeak APK."""
+        return DEFAULT_APK_MANIFEST_PATH
 
 
 def load_config(var_dir_override: Path | None = None) -> ServerConfig:

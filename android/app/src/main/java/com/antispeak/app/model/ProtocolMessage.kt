@@ -2,13 +2,26 @@ package com.antispeak.app.model
 
 import org.json.JSONObject
 
+/** Metadata describing an available AntiSpeak APK update on the LAN server. */
+data class ApkUpdateInfo(
+    val versionCode: Int,
+    val versionName: String,
+    val sha256: String,
+    val sizeBytes: Long,
+)
+
 /** Parsed server-to-client WebSocket control frames. */
 sealed class ServerEvent {
     data class StateChanged(val state: VoiceState) : ServerEvent()
-    data class SessionReady(val inputSampleRate: Int, val ttsSampleRate: Int) : ServerEvent()
+    data class SessionReady(
+        val inputSampleRate: Int,
+        val ttsSampleRate: Int,
+        val latestApk: ApkUpdateInfo? = null,
+    ) : ServerEvent()
     data class TtsStart(val sampleRate: Int) : ServerEvent()
     data object TtsEnd : ServerEvent()
     data object TtsCancel : ServerEvent()
+    data class ApkUpdate(val info: ApkUpdateInfo) : ServerEvent()
     data class ErrorNotice(val message: String) : ServerEvent()
     data object Ignored : ServerEvent()
 }
@@ -27,6 +40,22 @@ object ProtocolMessage {
     const val DEFAULT_TTS_SAMPLE_RATE: Int = 22050
     const val INPUT_SAMPLE_RATE: Int = 16000
 
+    /** Parse an APK metadata JSON object into ApkUpdateInfo when valid. */
+    fun parseApkUpdateInfo(obj: JSONObject?): ApkUpdateInfo? {
+        if (obj == null) return null
+        val versionCode = obj.optInt("versionCode", 0)
+        val versionName = obj.optString("versionName", "").trim()
+        val sha256 = obj.optString("sha256", "").trim().lowercase()
+        val sizeBytes = obj.optLong("sizeBytes", 0L)
+        if (versionCode <= 0 || versionName.isEmpty() || sha256.isEmpty()) return null
+        return ApkUpdateInfo(
+            versionCode = versionCode,
+            versionName = versionName,
+            sha256 = sha256,
+            sizeBytes = sizeBytes,
+        )
+    }
+
     /** Parse a raw JSON string received over the WebSocket into a ServerEvent. */
     fun parseServerEvent(rawJson: String): ServerEvent {
         val obj = runCatching { JSONObject(rawJson) }.getOrNull() ?: return ServerEvent.Ignored
@@ -35,10 +64,13 @@ object ProtocolMessage {
             "session_ready" -> ServerEvent.SessionReady(
                 inputSampleRate = obj.optInt("inputSampleRate", INPUT_SAMPLE_RATE),
                 ttsSampleRate = obj.optInt("ttsSampleRate", DEFAULT_TTS_SAMPLE_RATE),
+                latestApk = parseApkUpdateInfo(obj.optJSONObject("latestApk")),
             )
             "tts_start" -> ServerEvent.TtsStart(obj.optInt("sampleRate", DEFAULT_TTS_SAMPLE_RATE))
             "tts_end" -> ServerEvent.TtsEnd
             "tts_cancel" -> ServerEvent.TtsCancel
+            "apk_update" -> parseApkUpdateInfo(obj)?.let { ServerEvent.ApkUpdate(it) }
+                ?: ServerEvent.Ignored
             "error" -> ServerEvent.ErrorNotice(obj.optString("message", "unknown_error"))
             else -> ServerEvent.Ignored
         }

@@ -188,6 +188,66 @@ async def test_e2e_wss_audio_roundtrip(tmp_path: Path) -> None:
                     break
             assert tts_ended is True
             assert len(received_pcm) > 10000
+
+            # Verify live voice barge-in interrupts an actively speaking long reply over WSS.
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                long_reply_resp = await client.post(
+                    f"http://127.0.0.1:{control_port}/internal/reply",
+                    headers={HOOK_TOKEN_HEADER: hook_token},
+                    json={
+                        "conversationId": "00000000-0000-0000-0000-000000000001",
+                        "stepIndex": 2,
+                        "content": (
+                            "Here is a longer spoken update covering release notes, configuration "
+                            "details, and verification status across all active components so that "
+                            "the user has plenty of time to interrupt mid-sentence."
+                        ),
+                    },
+                )
+                assert long_reply_resp.status_code == 200
+                assert long_reply_resp.json()["delivered"] is True
+
+            # Wait until AI enters ai_speaking and starts streaming PCM bytes.
+            saw_ai_chunk = False
+            deadline = time.time() + 10.0
+            while time.time() < deadline:
+                raw = await asyncio.wait_for(ws.recv(), timeout=10.0)
+                if isinstance(raw, (bytes, bytearray)) and len(raw) > 0:
+                    saw_ai_chunk = True
+                    break
+            assert saw_ai_chunk is True
+
+            # Stream a realistic phone-level spoken interruption ("Hold on, wait a second.").
+            interrupt_pcm = await asyncio.to_thread(
+                _synthesize_16khz_pcm, "Hold on, wait a second."
+            )
+            import numpy as np
+
+            scaled_interrupt = (
+                np.clip(
+                    np.frombuffer(interrupt_pcm, dtype=np.int16).astype(np.float32) * 0.35,
+                    -32768,
+                    32767,
+                )
+                .astype(np.int16)
+                .tobytes()
+            )
+            for offset in range(0, len(scaled_interrupt), INPUT_FRAME_BYTES):
+                await ws.send(scaled_interrupt[offset : offset + INPUT_FRAME_BYTES])
+
+            saw_cancel = False
+            saw_user_speaking = False
+            deadline = time.time() + 10.0
+            while time.time() < deadline and not (saw_cancel and saw_user_speaking):
+                raw = await asyncio.wait_for(ws.recv(), timeout=10.0)
+                if isinstance(raw, str):
+                    msg = json.loads(raw)
+                    if msg.get("type") == "tts_cancel":
+                        saw_cancel = True
+                    elif msg.get("type") == "state" and msg.get("state") == "user_speaking":
+                        saw_user_speaking = True
+            assert saw_cancel is True
+            assert saw_user_speaking is True
     finally:
         server_task.cancel()
         try:

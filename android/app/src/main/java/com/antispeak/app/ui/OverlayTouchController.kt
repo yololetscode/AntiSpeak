@@ -7,14 +7,14 @@ import android.view.MotionEvent
 import android.view.View
 import kotlin.math.hypot
 
-/** Handles drag repositioning, tap-to-mute/barge-in, and long-press-to-close gestures. */
+/** Handles drag repositioning, tap-to-mute/barge-in, and long-press action menu gestures. */
 class OverlayTouchController(
     private val view: View,
     private val onDrag: (dx: Int, dy: Int) -> Unit,
     private val onDragFinished: () -> Unit,
     private val onTap: () -> Unit,
     private val onLongPressProgress: (Float) -> Unit,
-    private val onLongPressClose: () -> Unit,
+    private val onLongPress: () -> Unit,
 ) : View.OnTouchListener {
     private val handler = Handler(Looper.getMainLooper())
     private val dragSlopPx = 12f * view.resources.displayMetrics.density
@@ -27,7 +27,7 @@ class OverlayTouchController(
     private var holdStartMs = 0L
 
     companion object {
-        private const val LONG_PRESS_MS = 650L
+        private const val LONG_PRESS_MS = 550L
         private const val PROGRESS_TICK_MS = 32L
     }
 
@@ -38,8 +38,9 @@ class OverlayTouchController(
             onLongPressProgress(progress)
             if (progress >= 1f) {
                 closedByHold = true
+                onLongPressProgress(0f)
                 view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                onLongPressClose()
+                onLongPress()
                 return
             }
             handler.postDelayed(this, PROGRESS_TICK_MS)

@@ -9,6 +9,7 @@ from typing import Final
 import uvicorn
 
 from server.antigravity_bridge import AntigravityBridge
+from server.apk_updater import get_apk_metadata
 from server.config import ServerConfig, detect_lan_ip, load_config
 from server.discovery import LanBroadcaster
 from server.lan_app import create_lan_app
@@ -36,14 +37,23 @@ async def run_server(config: ServerConfig) -> None:
         models_dir=config.piper_models_dir,
         kokoro_models_dir=config.kokoro_models_dir,
     )
-    bridge = AntigravityBridge()
-    session_hub = VoiceSessionHub(stt=stt, tts=tts, bridge=bridge)
+    bridge = AntigravityBridge(settings_path=config.runtime_settings_path)
+    session_hub = VoiceSessionHub(
+        stt=stt,
+        tts=tts,
+        bridge=bridge,
+        apk_metadata_provider=lambda: get_apk_metadata(
+            config.apk_path, config.apk_manifest_path
+        ),
+        settings_path=config.runtime_settings_path,
+    )
 
     async def _on_reply(_conv_id: str, text: str) -> None:
         await session_hub.speak_text(text)
 
     bridge.set_reply_callback(_on_reply)
     bridge.start_watcher()
+    session_hub.start_compaction_monitor()
 
     lan_app = create_lan_app(config, security, session_hub, tls_fingerprint)
     local_app = create_local_app(config, security, bridge, session_hub, tls_fingerprint)
@@ -97,6 +107,7 @@ async def run_server(config: ServerConfig) -> None:
         warm_task.cancel()
         await asyncio.gather(warm_task, return_exceptions=True)
         broadcaster.stop()
+        await session_hub.stop_compaction_monitor()
         await bridge.stop_watcher()
 
 

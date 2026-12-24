@@ -15,9 +15,8 @@ import numpy as np
 
 from server.config import INPUT_SAMPLE_RATE, PROJECT_ROOT
 from server.runtime_settings import (
-    RuntimeSettings,
     load_runtime_settings,
-    save_runtime_settings,
+    update_runtime_settings,
 )
 
 LOGGER: Final[logging.Logger] = logging.getLogger("antispeak.stt")
@@ -201,8 +200,8 @@ class WhisperTranscriber:
         with self._lock:
             self._gpu_enabled = target
             if self._settings_path is not None:
-                save_runtime_settings(
-                    self._settings_path, RuntimeSettings(gpu_acceleration=target)
+                update_runtime_settings(
+                    self._settings_path, gpu_acceleration=target
                 )
             self._model = None
             gc.collect()

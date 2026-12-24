@@ -19,10 +19,25 @@
     <string name="btn_unpair">Unpair Device</string>
     <string name="notif_channel_name">AntiSpeak Voice Overlay</string>
     <string name="notif_title">AntiSpeak is listening</string>
-    <string name="notif_text">Long-press the glowing ribbon to close.</string>
+    <string name="notif_text">Long-press the glowing ribbon for mute or close options.</string>
     <string name="action_settings">Settings</string>
+    <string name="action_mute_mic">Mute Mic</string>
+    <string name="action_unmute_mic">Unmute Mic</string>
     <string name="action_close">Close</string>
     <string name="section_performance">Performance</string>
     <string name="gpu_accel_title">GPU Acceleration (Whisper STT)</string>
     <string name="gpu_accel_default_desc">Uses desktop GPU for faster speech recognition</string>
+    <string name="updates_title">App Updates (LAN OTA)</string>
+    <string name="updates_default_desc">Check paired desktop for newer AntiSpeak APK builds</string>
+    <string name="btn_check_update">Check for Update</string>
+    <string name="update_notif_channel_name">AntiSpeak App Updates</string>
+    <string name="update_notif_title">AntiSpeak %1$s Ready</string>
+    <string name="update_notif_text">Tap to install the verified update from your desktop.</string>
+    <string name="section_antigravity_models">Antigravity Models</string>
+    <string name="talk_model_title">Talk Model (Voice Chat)</string>
+    <string name="talk_effort_label">Talk Effort Level</string>
+    <string name="coding_model_title">Project Coding Model (Delegated Work)</string>
+    <string name="coding_effort_label">Coding Effort Level</string>
+    <string name="btn_save_models">Apply Model Setup</string>
+    <string name="models_loading">Loading available models from desktop…</string>
 </resources>
