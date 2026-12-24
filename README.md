@@ -18,6 +18,10 @@ It combines an on-device/LAN Android floating overlay app, a Python voice bridge
 - **Session Usage & Quota Card**: View local voice session usage and context metrics directly in the Android app (and Antigravity quota when `agy` CLI is available).
 - **Local-First & Private**: Audio, speech-to-text, and text-to-speech (Piper) run locally on your machine. LAN and loopback APIs are strictly separated.
 
+## Known Issues
+
+- **Usage Function**: The session usage and quota function is known to not be working right now.
+
 ## Repository Layout
 
 - `android/` — Android app (`com.antispeak.app`) with floating overlay, audio engine, settings UI, and Keystore-backed token storage.
