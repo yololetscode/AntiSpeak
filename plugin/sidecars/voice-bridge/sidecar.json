@@ -1,0 +1,6 @@
+{
+  "display_name": "AntiSpeak Voice Bridge",
+  "description": "Runs the local LAN HTTPS/WSS voice bridge and connects mobile voice turns to Antigravity via agentapi.",
+  "command": "/home/james/Documents/AppProjects/AntiSpeak/bin/antispeak-server",
+  "restart_policy": "on-failure"
+}

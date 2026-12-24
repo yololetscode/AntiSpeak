@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "antispeak": {
+      "command": "python3",
+      "args": ["/home/james/Documents/AppProjects/AntiSpeak/plugin/scripts/mcp_server.py"]
+    }
+  }
+}

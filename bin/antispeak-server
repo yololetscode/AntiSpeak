@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Launcher for the AntiSpeak local LAN voice bridge server.
+set -euo pipefail
+
+PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "${PROJECT_ROOT}"
+export PYTHONPATH="${PROJECT_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+
+# Prepend pip-installed NVIDIA shared library dirs (e.g., cublas/cuda_nvrtc) when present.
+NVIDIA_LIBS=""
+for lib_dir in "${PROJECT_ROOT}"/.venv/lib/python*/site-packages/nvidia/*/lib; do
+  if [ -d "${lib_dir}" ]; then
+    NVIDIA_LIBS="${NVIDIA_LIBS:+${NVIDIA_LIBS}:}${lib_dir}"
+  fi
+done
+if [ -n "${NVIDIA_LIBS}" ]; then
+  export LD_LIBRARY_PATH="${NVIDIA_LIBS}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+fi
+
+exec "${PROJECT_ROOT}/.venv/bin/python" -m server.main "$@"

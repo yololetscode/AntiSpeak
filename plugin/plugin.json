@@ -1,0 +1,5 @@
+{
+  "name": "antispeak",
+  "version": "1.0.0",
+  "description": "Local LAN full-duplex voice bridge for talking to Antigravity from the AntiSpeak Android overlay."
+}

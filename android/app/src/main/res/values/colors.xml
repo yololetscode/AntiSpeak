@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ag_canvas">#121317</color>
+    <color name="ag_surface">#1A1C23</color>
+    <color name="ag_inset">#101116</color>
+    <color name="ag_border">#2A2D38</color>
+    <color name="ag_text_primary">#F4F6FB</color>
+    <color name="ag_text_muted">#9AA3B8</color>
+    <color name="ag_blue">#2D8CFF</color>
+    <color name="ag_green">#34A853</color>
+    <color name="ag_violet">#7B61FF</color>
+    <color name="ag_red">#EA4335</color>
+</resources>

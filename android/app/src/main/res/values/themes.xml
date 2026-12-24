@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.AntiSpeak" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">@color/ag_canvas</item>
+        <item name="android:statusBarColor">@color/ag_canvas</item>
+        <item name="android:navigationBarColor">@color/ag_canvas</item>
+        <item name="android:textColorPrimary">@color/ag_text_primary</item>
+        <item name="android:textColorSecondary">@color/ag_text_muted</item>
+    </style>
+</resources>

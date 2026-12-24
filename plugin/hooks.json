@@ -1,0 +1,18 @@
+{
+  "antispeak-reply-forwarder": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 /home/james/Documents/AppProjects/AntiSpeak/plugin/scripts/reply_hook.py",
+        "timeout": 2
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "python3 /home/james/Documents/AppProjects/AntiSpeak/plugin/scripts/reply_hook.py",
+        "timeout": 2
+      }
+    ]
+  }
+}

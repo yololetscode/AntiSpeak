@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>AntiSpeak — Local Voice Bridge</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <header class="masthead">
+        <div class="brand">
+          <span class="ribbon-dot" aria-hidden="true"></span>
+          <h1>AntiSpeak</h1>
+        </div>
+        <span id="conn-badge" class="badge badge-idle">Waiting for phone</span>
+      </header>
+
+      <section class="grid">
+        <article class="card pairing-card">
+          <h2>Pair Android Phone</h2>
+          <div class="qr-wrap">
+            <img id="qr-img" alt="AntiSpeak pairing QR code" width="220" height="220" />
+          </div>
+          <div class="code-row">
+            <span class="label">Pairing code</span>
+            <strong id="pair-code" class="pair-code">------</strong>
+          </div>
+          <p class="meta">Expires in <span id="pair-ttl">--</span>s</p>
+          <div class="actions">
+            <button id="btn-rotate" type="button">Rotate Code</button>
+            <button id="btn-copy-uri" type="button" class="secondary">Copy Pairing Link</button>
+          </div>
+        </article>
+
+        <article class="card status-card">
+          <h2>Connection &amp; Bridge</h2>
+          <dl class="kv-list">
+            <dt>LAN Endpoint</dt>
+            <dd id="lan-endpoint">--</dd>
+            <dt>TLS SHA-256</dt>
+            <dd id="tls-fp" class="mono-wrap">--</dd>
+            <dt>Phone Device</dt>
+            <dd id="device-name">Not connected</dd>
+            <dt>Voice State</dt>
+            <dd id="voice-state">idle</dd>
+            <dt>Conversation</dt>
+            <dd id="conv-id" class="mono-wrap">Auto-created on first turn</dd>
+            <dt>Engine</dt>
+            <dd id="engine-info">--</dd>
+          </dl>
+          <div class="actions">
+            <button id="btn-speak" type="button">Speak Test</button>
+          </div>
+          <div class="toggle-row">
+            <label class="toggle-meta" for="gpu-toggle">
+              <span class="toggle-title">GPU Acceleration (Whisper STT)</span>
+              <span id="gpu-status-hint" class="hint">Checking GPU availability…</span>
+            </label>
+            <input id="gpu-toggle" class="toggle-input" type="checkbox" />
+          </div>
+          <div class="firewall-box">
+            <span class="label">Allow LAN port (if ufw blocks phone)</span>
+            <code id="ufw-cmd">--</code>
+          </div>
+        </article>
+      </section>
+
+      <section class="card voice-card" aria-labelledby="voice-heading">
+        <div class="section-header">
+          <h2 id="voice-heading">Voice &amp; Speaking Style</h2>
+          <span id="active-voice-pill" class="voice-pill">Loading…</span>
+        </div>
+
+        <form id="voice-form" class="voice-form" action="/api/v1/voice" method="POST" aria-labelledby="voice-heading">
+          <div class="field-group">
+            <label for="voice-select">Voice Character</label>
+            <select id="voice-select" name="voiceId" class="brand-select"></select>
+            <span id="voice-description" class="hint">Local neural Piper ONNX voice</span>
+          </div>
+
+          <fieldset class="preset-group">
+            <legend>Speaking Style</legend>
+            <div id="preset-grid" class="preset-grid"></div>
+          </fieldset>
+
+          <div class="slider-grid">
+            <div class="slider-field">
+              <div class="slider-head">
+                <label for="speed-range">Speaking Speed</label>
+                <output id="speed-value" for="speed-range" class="slider-output">1.00×</output>
+              </div>
+              <input id="speed-range" name="speed" type="range" min="0.75" max="1.40" step="0.05" value="1.00" />
+            </div>
+
+            <div class="slider-field">
+              <div class="slider-head">
+                <label for="expr-range">Expressiveness</label>
+                <output id="expr-value" for="expr-range" class="slider-output">0.67</output>
+              </div>
+              <input id="expr-range" name="expressiveness" type="range" min="0.20" max="1.00" step="0.05" value="0.67" />
+            </div>
+          </div>
+
+          <div class="actions">
+            <button id="btn-apply-voice" type="submit">Apply Voice Style</button>
+            <button id="btn-preview-browser" type="button" class="secondary">Preview in Browser</button>
+            <button id="btn-preview-phone" type="button" class="secondary">Preview on Phone</button>
+          </div>
+          <p id="voice-feedback" class="voice-feedback" role="status" aria-live="polite"></p>
+        </form>
+      </section>
+
+      <section class="card transcript-card">
+        <h2>Recent Voice Transcript</h2>
+        <ul id="history-list" class="history-list">
+          <li class="empty">No voice turns yet.</li>
+        </ul>
+      </section>
+    </main>
+    <script src="/app.js"></script>
+  </body>
+</html>

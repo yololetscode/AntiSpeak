@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AntiSpeak</string>
+    <string name="setup_subtitle">Local LAN voice bridge for Antigravity</string>
+    <string name="section_permissions">Permissions</string>
+    <string name="perm_mic">Microphone</string>
+    <string name="perm_overlay">Display over other apps</string>
+    <string name="perm_notifications">Notifications</string>
+    <string name="btn_grant">Grant</string>
+    <string name="btn_granted">Ready</string>
+    <string name="section_pairing">Server Pairing</string>
+    <string name="hint_host">Server IP (auto-discovered on LAN)</string>
+    <string name="hint_port">Port (8765)</string>
+    <string name="hint_code">6-digit pairing code</string>
+    <string name="hint_fingerprint">TLS SHA-256 fingerprint (optional)</string>
+    <string name="btn_paste_link">Paste Pairing Link</string>
+    <string name="btn_pair_launch">Pair &amp; Launch Ribbon</string>
+    <string name="btn_start_overlay">Launch Ribbon Overlay</string>
+    <string name="btn_unpair">Unpair Device</string>
+    <string name="notif_channel_name">AntiSpeak Voice Overlay</string>
+    <string name="notif_title">AntiSpeak is listening</string>
+    <string name="notif_text">Long-press the glowing ribbon to close.</string>
+    <string name="action_settings">Settings</string>
+    <string name="action_close">Close</string>
+    <string name="section_performance">Performance</string>
+    <string name="gpu_accel_title">GPU Acceleration (Whisper STT)</string>
+    <string name="gpu_accel_default_desc">Uses desktop GPU for faster speech recognition</string>
+</resources>
